@@ -1,20 +1,24 @@
 #include "vless_config.hpp"
 #include <sstream>
+#include <charconv>
 
 namespace gtc::core {
 
+// Invalid %XX sequences are kept as-is. Never throws.
 static std::string urlDecode(const std::string& s) {
     std::string out;
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '%' && i + 2 < s.size()) {
-            int value = std::stoi(s.substr(i + 1, 2), nullptr, 16);
-            out += static_cast<char>(value);
-            i += 2;
-        } else if (s[i] == '+') {
-            out += ' ';
-        } else {
-            out += s[i];
+            unsigned value = 0;
+            const char* first = s.data() + i + 1;
+            auto [end, ec] = std::from_chars(first, first + 2, value, 16);
+            if (ec == std::errc() && end == first + 2) {
+                out += static_cast<char>(value);
+                i += 2;
+                continue;
+            }
         }
+        out += s[i] == '+' ? ' ' : s[i];
     }
     return out;
 }
@@ -46,10 +50,24 @@ std::optional<VlessConfig> VlessConfig::parse(const std::string& uri) {
     auto colonPos = hostPort.rfind(':');
     if (colonPos == std::string::npos) return std::nullopt;
 
+    std::string host = hostPort.substr(0, colonPos);
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+
+    std::string portText = hostPort.substr(colonPos + 1);
+    if (!portText.empty() && portText.back() == '/') portText.pop_back();
+    unsigned port = 0;
+    const char* portEnd = portText.data() + portText.size();
+    auto [end, ec] = std::from_chars(portText.data(), portEnd, port);
+    if (ec != std::errc() || end != portEnd || port == 0 || port > 65535) return std::nullopt;
+    if (uuid.empty() || host.empty()) return std::nullopt;
+
     VlessConfig cfg;
+    cfg.raw = uri;
     cfg.uuid = uuid;
-    cfg.host = hostPort.substr(0, colonPos);
-    cfg.port = static_cast<uint16_t>(std::stoi(hostPort.substr(colonPos + 1)));
+    cfg.host = host;
+    cfg.port = static_cast<uint16_t>(port);
     cfg.remark = remark;
 
     std::istringstream qs(query);

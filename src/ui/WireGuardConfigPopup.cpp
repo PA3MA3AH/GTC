@@ -17,7 +17,7 @@ WireGuardConfigPopup* WireGuardConfigPopup::create() {
 static TextInput* makeField(CCLayer* parent, float y, float width, const char* placeholder, const std::string& existing) {
     auto input = TextInput::create(width, placeholder);
     input->setPosition({ 210.f, y });
-    input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=:._-@?&#%");
+    input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=:._-@?&#%, []");
     if (!existing.empty()) input->setString(existing);
     parent->addChild(input);
     return input;
@@ -33,7 +33,7 @@ bool WireGuardConfigPopup::init() {
     auto existing = loadWireGuardConfig();
     auto size = m_size;
     float y = size.height - 60.f;
-    float step = 45.f;
+    float step = 37.f;
 
     auto addLabel = [&](const char* text, float posY) {
         auto label = CCLabelBMFont::create(text, "goldFont.fnt");
@@ -45,6 +45,7 @@ bool WireGuardConfigPopup::init() {
 
     addLabel("Private Key", y);
     m_privateKeyInput = makeField(m_mainLayer, y, 180.f, "base64 private key", existing.privateKey);
+    m_privateKeyInput->setPasswordMode(true);
     y -= step;
 
     addLabel("Address", y);
@@ -53,6 +54,11 @@ bool WireGuardConfigPopup::init() {
 
     addLabel("Peer Public Key", y);
     m_peerPublicKeyInput = makeField(m_mainLayer, y, 180.f, "base64 public key", existing.peerPublicKey);
+    y -= step;
+
+    addLabel("Preshared Key", y);
+    m_presharedKeyInput = makeField(m_mainLayer, y, 180.f, "optional", existing.presharedKey);
+    m_presharedKeyInput->setPasswordMode(true);
     y -= step;
 
     addLabel("Endpoint", y);
@@ -86,13 +92,14 @@ void WireGuardConfigPopup::onSave(CCObject*) {
     cfg.address = m_addressInput->getString();
     cfg.peerPublicKey = m_peerPublicKeyInput->getString();
     cfg.endpoint = m_endpointInput->getString();
+    cfg.presharedKey = m_presharedKeyInput->getString();
     cfg.allowedIps = m_allowedIpsInput->getString();
 
-    if (!cfg.isValid()) {
+    if (!cfg.isValid() || cfg.address.empty()) {
         m_statusLabel->setString("Missing required fields");
         return;
     }
 
     saveWireGuardConfig(cfg);
-    m_statusLabel->setString("Saved!");
+    m_statusLabel->setString("Saved! Restart the game to apply.");
 }

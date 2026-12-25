@@ -7,9 +7,9 @@
 namespace gtc::core {
 
 // Blocking TCP connect-time measurement. Call from a background thread only.
-inline int measureTcpPingMs(const std::string& host, uint16_t port, int timeoutMs = 2000) {
+inline int measureTcpPingMs(const std::string& host, uint16_t port, int family = AF_UNSPEC, int timeoutMs = 2000) {
     addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
 
     addrinfo* result = nullptr;

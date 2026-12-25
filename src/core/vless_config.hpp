@@ -14,6 +14,7 @@ struct VlessConfig {
     std::string publicKey; // pbk
     std::string shortId;   // sid
     std::string remark;
+    std::string raw;       // original link, saved as-is so no parameters are lost
 
     bool isValid() const {
         return !uuid.empty() && !host.empty() && port != 0;

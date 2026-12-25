@@ -3,24 +3,14 @@
 #include <deque>
 #include <array>
 #include <mutex>
-#include <chrono>
+#include "categories.hpp"
 
 namespace gtc::core {
 
-enum class TrafficCategory {
-    GlobedOnline = 0,
-    GeodeModsUpdate = 1,
-    GdMusicDownload = 2,
-    Count = 3
-};
-
-enum class Protocol {
-    WireGuard = 0,
-    VLESS = 1
-};
-
 struct CategoryStatus {
     Protocol protocol = Protocol::WireGuard;
+    uint64_t wireGuardCount = 0;
+    uint64_t directCount = 0;
     std::string pingText = "...";
     bool checking = false;
 };
@@ -44,40 +34,52 @@ public:
     }
 
     CategoryStatus getStatus(TrafficCategory cat) {
+        // Other and Shared always use WireGuard and have no configurable row.
+        if (static_cast<size_t>(cat) >= m_status.size()) return {};
         std::lock_guard lock(m_statusMutex);
         return m_status[static_cast<size_t>(cat)];
     }
 
     void setProtocol(TrafficCategory cat, Protocol p) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].protocol = p;
     }
 
     void setPingText(TrafficCategory cat, const std::string& text) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].pingText = text;
     }
 
     void setChecking(TrafficCategory cat, bool v) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].checking = v;
     }
 
-    static const char* categoryName(TrafficCategory cat) {
-        switch (cat) {
-            case TrafficCategory::GlobedOnline:     return "Globed Online";
-            case TrafficCategory::GeodeModsUpdate:  return "Geode Mods Update";
-            case TrafficCategory::GdMusicDownload:  return "GD Music Download";
-            default: return "?";
-        }
+    Protocol routeFor(TrafficCategory cat) {
+        auto index = static_cast<size_t>(cat);
+        if (index >= categories.size()) return Protocol::WireGuard;
+        std::lock_guard lock(m_statusMutex);
+        return m_status[index].protocol;
+    }
+
+    void countConnection(TrafficCategory cat, Protocol route) {
+        auto index = static_cast<size_t>(cat);
+        if (index >= categories.size()) return;
+        std::lock_guard lock(m_statusMutex);
+        auto& status = m_status[index];
+        if (route == Protocol::Direct) ++status.directCount;
+        else ++status.wireGuardCount;
     }
 
     static const char* protocolName(Protocol p) {
-        return p == Protocol::WireGuard ? "WireGuard" : "VLESS";
+        return p == Protocol::WireGuard ? "WireGuard" : "Direct";
     }
 
     static Protocol nextProtocol(Protocol p) {
-        return p == Protocol::WireGuard ? Protocol::VLESS : Protocol::WireGuard;
+        return p == Protocol::WireGuard ? Protocol::Direct : Protocol::WireGuard;
     }
 
 private:
@@ -85,7 +87,7 @@ private:
     std::mutex m_logMutex;
     std::mutex m_statusMutex;
     std::deque<std::string> m_log;
-    std::array<CategoryStatus, static_cast<size_t>(TrafficCategory::Count)> m_status;
+    std::array<CategoryStatus, categories.size()> m_status;
 };
 
 }

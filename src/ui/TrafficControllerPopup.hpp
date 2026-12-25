@@ -19,16 +19,20 @@ protected:
     void onOpenWgConfig(CCObject*);
     void onOpenVlessConfig(CCObject*);
     void onTestHandshake(CCObject*);
+    void onTunnelIp(CCObject*);
+    void onMusicCdn(CCObject*);
+    void runHttpCheck(bool music);
 
 private:
     CCLabelBMFont* m_statusLabel = nullptr;
+    CCLabelBMFont* m_udpLabel = nullptr;
 
     struct RowUI {
         CCMenuItemSpriteExtra* protocolButton = nullptr;
         ButtonSprite* protocolSprite = nullptr;
         CCLabelBMFont* pingLabel = nullptr;
     };
-    RowUI m_rows[3];
+    std::array<RowUI, gtc::core::categories.size()> m_rows{};
 
     CCLabelBMFont* m_logLabel = nullptr;
     CCMenu* m_buttonMenu = nullptr;

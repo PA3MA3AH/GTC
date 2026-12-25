@@ -7,6 +7,7 @@ struct WireGuardConfig {
     std::string privateKey;
     std::string address;
     std::string peerPublicKey;
+    std::string presharedKey;  // optional, empty if the server peer has no PSK
     std::string endpoint;      // host:port
     std::string allowedIps = "0.0.0.0/0";
 

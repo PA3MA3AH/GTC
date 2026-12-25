@@ -29,7 +29,7 @@ add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 setup_geode_mod(${PROJECT_NAME} EXTERNALS geode.node-ids:1.23.3)
 
-# --- MinHook: fetch source only, compile directly into our own target ---
+# MinHook is linked statically into both the mod and the optional Winsock test.
 CPMAddPackage(
     NAME minhook
     GITHUB_REPOSITORY TsudaKageyu/minhook
@@ -37,7 +37,7 @@ CPMAddPackage(
     DOWNLOAD_ONLY TRUE
 )
 
-target_sources(${PROJECT_NAME} PRIVATE
+add_library(gtc_minhook STATIC
     ${minhook_SOURCE_DIR}/src/buffer.c
     ${minhook_SOURCE_DIR}/src/hook.c
     ${minhook_SOURCE_DIR}/src/trampoline.c
@@ -51,29 +51,40 @@ set_source_files_properties(
 )
 
 if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-    target_sources(${PROJECT_NAME} PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde64.c)
+    target_sources(gtc_minhook PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde64.c)
 else()
-    target_sources(${PROJECT_NAME} PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde32.c)
+    target_sources(gtc_minhook PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde32.c)
 endif()
 
-target_include_directories(${PROJECT_NAME} PRIVATE
-    ${minhook_SOURCE_DIR}/include
-    ${minhook_SOURCE_DIR}/src
-    ${minhook_SOURCE_DIR}/src/hde
-)
+target_include_directories(gtc_minhook PUBLIC ${minhook_SOURCE_DIR}/include)
+target_link_libraries(${PROJECT_NAME} ws2_32 gtc_minhook)
 
-target_link_libraries(${PROJECT_NAME} ws2_32)
+foreach(test tcp udp)
+    if(test STREQUAL "tcp")
+        set(test_src tests/winsock.cpp)
+    else()
+        set(test_src tests/udp_winsock.cpp src/network/wg_tunnel.cpp)
+    endif()
+    add_executable(gtc_${test}_test EXCLUDE_FROM_ALL ${test_src}
+        src/network/hooks.cpp src/network/dns_routes.cpp src/network/udp_routes.cpp)
+    target_compile_definitions(gtc_${test}_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(gtc_${test}_test ws2_32 gtc_minhook)
+endforeach()
 
-# --- BoringTun (WireGuard engine, prebuilt via cargo-xwin) ---
-target_include_directories(${PROJECT_NAME} PRIVATE
+# --- WireGuard core: rust/gtcwg (BoringTun + smoltcp), see scripts/build-core.sh ---
+add_library(gtc_core INTERFACE)
+target_include_directories(gtc_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/boringtun/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/include
 )
 
-target_link_libraries(${PROJECT_NAME}
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/boringtun/lib/win64/boringtun.lib
+target_link_libraries(gtc_core INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/lib/win64/gtcwg.lib
     bcrypt
     ntdll
     userenv
     advapi32
     secur32
 )
+target_link_libraries(${PROJECT_NAME} gtc_core)
+target_link_libraries(gtc_udp_test gtc_core)

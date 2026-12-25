@@ -18,6 +18,7 @@ private:
     TextInput* m_addressInput = nullptr;
     TextInput* m_peerPublicKeyInput = nullptr;
     TextInput* m_endpointInput = nullptr;
+    TextInput* m_presharedKeyInput = nullptr;
     TextInput* m_allowedIpsInput = nullptr;
     CCLabelBMFont* m_statusLabel = nullptr;
 };

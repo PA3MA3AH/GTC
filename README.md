@@ -1,37 +1,45 @@
 # GTC — Geode Traffic Controller
 
-A Geode mod for Geometry Dash that gives visibility and control over the game's network traffic.
+<img src="logo.png" width="128" alt="GTC logo" />
 
-GTC intercepts outbound connections made by the game and its ecosystem — Geode's own mod updater, Globed's online multiplayer traffic, and in-game music/asset downloads — and lets you inspect and route them through your own proxy, without touching your system-wide network configuration.
+**v1.4.0-beta.6** · [Changelog](changelog.md) · [Technical guide, builds and tests](TESTING.md)
 
-## Features
-
-- **Traffic visibility.** Every outbound connection made by the game is logged in real time, with destination IP and port.
-- **Per-category monitoring.** Globed Online, Geode Mods Update, and GD Music Download are tracked separately, each with a live latency check.
-- **Tunnel engine.** A WireGuard client is embedded directly in the mod via [BoringTun](https://github.com/cloudflare/boringtun), Cloudflare's Rust implementation of the WireGuard protocol. No external WireGuard client or system-level VPN is required.
-- **VLESS support.** Planned alongside WireGuard as a second tunnel backend.
-- **In-game configuration.** WireGuard and VLESS credentials are entered and stored directly from a settings popup — no config files to edit by hand.
-
-## Status
-
-Early development. The network hook layer, traffic UI, and WireGuard handshake engine are functional and tested against a real server. Full traffic tunneling (as opposed to handshake-only testing) is in progress. See [changelog.md](changelog.md) for details.
+GTC lets you choose which Geometry Dash connections use WireGuard and which go directly to the internet. It runs inside the game, so other apps keep their usual network settings. The mod includes a WireGuard client powered by [BoringTun](https://github.com/cloudflare/boringtun).
 
 ## Requirements
 
-- [Geode](https://geode-sdk.org) 5.9.0 or later
-- Geometry Dash 2.2081, Windows build (native or via Proton)
+- Geometry Dash **2.2091** for Windows x64 (also tested under Proton)
+- Geode **6.1.0** and `geode.node-ids` **1.23.3** or newer
+- For tunneling: a WireGuard profile with a tunnel IPv4 address and a server reachable over IPv4
 
-## Building from source
+## Getting started
 
-```sh
-git clone https://github.com/PA3MA3AH/GTC.git
-cd GTC
-./scripts/build-boringtun.sh
-geode build
-```
+1. With the game closed, put `jyste.gtc.geode` in the game's `geode/mods/` folder. To build the package yourself, follow the [build instructions](TESTING.md#build-instructions).
+2. Launch the game and select the round **GTC** button at the bottom of the main menu. Without a profile, connections go directly to their destinations.
+3. Open **WG Config**. Enter the client private key, tunnel IPv4 address, peer public key and endpoint (`host:port`). Add the preshared key if your peer uses one. Select **Save** and restart the game.
+4. Run **Test Handshake** to check the peer, then **Tunnel IP** to see the public IPv4 address for a request through the tunnel.
+5. Choose **WireGuard** or **Direct** for each category. GTC saves the choice and applies it to new connections. Reconnect to move an existing session to a different route.
 
-`build-boringtun.sh` cross-compiles the WireGuard engine (BoringTun) for `x86_64-pc-windows-msvc` using [cargo-xwin](https://github.com/rust-cross/cargo-xwin) and places the resulting static library where the mod's build expects it. It requires a Rust toolchain with the `x86_64-pc-windows-msvc` target installed.
+## What you can route
+
+| Category | Traffic |
+| --- | --- |
+| Globed Online | Multiplayer connections and optional UDP server pings and gameplay |
+| Geode Mods Update | Geode catalog and update requests |
+| GD Music Download | Music requests to recognized Newgrounds domains |
+| GD Online | Online levels, searches and other game services |
+
+The rows count TCP connection attempts. **Music CDN** checks the route to the audio server using an HTTP header request without downloading a song.
+
+**Globed UDP is experimental and off by default.** To try it, enable **Globed UDP (experimental)** in GTC's Geode settings, restart the game and choose a route under **Globed Online**. Check the separate UDP counters for relay activity.
+
+## Limits and privacy
+
+- WireGuard carries IPv4 only. With a profile, unknown and shared TCP destinations use WireGuard. Native IPv6 connections assigned to WireGuard fail. An application can retry over IPv4.
+- LAN traffic, system DNS and other mods' UDP stay direct. Some networking APIs can bypass the hooks. See [routing rules and limitations](TESTING.md#how-gtc-chooses-a-tcp-route).
+- **Allowed IPs** is stored but does not control routing. **VLESS Config** can save a URI; VLESS tunneling is unavailable in this beta.
+- Geode stores the profile locally. Keep keys private and redact addresses before sharing screenshots of the in-game log.
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE).
+GTC is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Third-party components retain their own licenses.
