@@ -3,6 +3,7 @@
 #include "VlessConfigPopup.hpp"
 
 #include "../core/ping.hpp"
+#include "../core/route_preferences.hpp"
 #include "../network/dns_routes.hpp"
 #include "../network/wg_tunnel.hpp"
 #include "../network/hooks.hpp"
@@ -21,9 +22,16 @@ std::string routingStatus() {
     using namespace gtc::network;
     if (!hooksReady()) return "Hook error - traffic may bypass WG";
     if (sessionState() == SessionState::Direct) return "Direct - no WG config at launch";
-    if (!dnsHooksReady()) return "DNS hook error - Direct disabled";
+    if (!dnsHooksReady()) return globedUdpReady()
+        ? "DNS hook error - TCP and Globed UDP require WG"
+        : "DNS hook error - TCP requires WG | UDP direct";
     if (sessionState() == SessionState::Blocked) return "WG blocked - check WG config";
-    return fmt::format("WG: {} redirects | UDP direct", redirectedCount());
+    if (globedUdpReady()) {
+        auto mode = TrafficState::instance().routeFor(TrafficCategory::GlobedOnline);
+        return fmt::format("WG: {} TCP attempts | Globed UDP: {}",
+            redirectedCount(), mode == Protocol::WireGuard ? "WG (IPv4)" : "Direct");
+    }
+    return fmt::format("WG total: {} TCP attempts | UDP direct", redirectedCount());
 }
 
 // "ip-mode" setting: 0 = IPv4, 1 = IPv6, 2 = both. Call on the main thread.
@@ -55,7 +63,6 @@ bool TrafficControllerPopup::init() {
 
     m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
     m_statusLabel->setPosition({ size.width / 2.f - 35.f, size.height - 45.f });
-    m_statusLabel->setScale(0.6f);
     m_mainLayer->addChild(m_statusLabel);
 
     m_buttonMenu = CCMenu::create();
@@ -100,8 +107,8 @@ bool TrafficControllerPopup::init() {
             "chatFont.fnt"
         );
         pingLabel->setAnchorPoint({ 1.f, 0.5f });
+        pingLabel->setAlignment(kCCTextAlignmentRight);
         pingLabel->setPosition({ size.width - 20.f, rowY });
-        pingLabel->setScale(0.5f);
         m_mainLayer->addChild(pingLabel);
 
         m_rows[i].protocolButton = button;
@@ -111,9 +118,23 @@ bool TrafficControllerPopup::init() {
         rowY -= rowStep;
     }
 
+    if (gtc::network::sessionState() != gtc::network::SessionState::Direct) {
+        auto legend = CCLabelBMFont::create(
+            "Counts show new TCP connection attempts by route.", "chatFont.fnt"
+        );
+        legend->setPosition({ size.width / 2.f, rowY + 8.f });
+        legend->limitLabelWidth(size.width - 40.f, 0.5f, 0.f);
+        m_mainLayer->addChild(legend);
+        if (gtc::network::globedUdpReady()) {
+            m_udpLabel = CCLabelBMFont::create("", "chatFont.fnt");
+            m_udpLabel->setPosition({ size.width / 2.f, rowY - 5.f });
+            m_mainLayer->addChild(m_udpLabel);
+        }
+    }
+
     m_logLabel = CCLabelBMFont::create("", "chatFont.fnt");
     m_logLabel->setAnchorPoint({ 0.f, 1.f });
-    m_logLabel->setPosition({ 20.f, rowY - 10.f });
+    m_logLabel->setPosition({ 20.f, rowY - (m_udpLabel ? 15.f : 10.f) });
     m_logLabel->setScale(0.4f);
     m_mainLayer->addChild(m_logLabel);
 
@@ -193,10 +214,10 @@ void TrafficControllerPopup::onCycleProtocol(CCObject* sender) {
     auto current = TrafficState::instance().getStatus(cat).protocol;
     auto next = TrafficState::nextProtocol(current);
 
-    TrafficState::instance().setProtocol(cat, next);
-    Mod::get()->setSavedValue<bool>(categories[button->getTag()].directKey, next == Protocol::Direct);
-    TrafficState::instance().pushLog(fmt::format("[{}] New TCP connections: {}",
-        categoryLabel(cat), TrafficState::protocolName(next)));
+    if (!setRoutePreference(*Mod::get(), cat, next)) return;
+    const bool udp = cat == TrafficCategory::GlobedOnline && gtc::network::globedUdpReady();
+    TrafficState::instance().pushLog(fmt::format("[{}] New {} connections: {}",
+        categoryLabel(cat), udp ? "TCP/UDP" : "TCP", TrafficState::protocolName(next)));
     updateRow(cat);
 }
 
@@ -211,8 +232,19 @@ void TrafficControllerPopup::updateRow(TrafficCategory cat) {
     auto& row = m_rows[i];
     row.protocolButton->setEnabled(canChoose);
     row.protocolSprite->setString(TrafficState::protocolName(mode));
-    auto text = noConfig ? status.pingText : fmt::format("WG: {}  Direct: {}", status.wireGuardCount, status.directCount);
-    row.pingLabel->setString(text.c_str());
+    auto label = row.pingLabel;
+    const float buttonRight = row.protocolButton->getPositionX() + row.protocolButton->getContentWidth() / 2.f;
+    const float available = label->getPositionX() - buttonRight - 6.f;
+    constexpr float scale = 0.5f;
+    if (noConfig) {
+        label->setString(status.pingText.c_str());
+    } else {
+        label->setString(fmt::format("WG: {}  Direct: {}", status.wireGuardCount, status.directCount).c_str());
+        if (label->getContentWidth() * scale > available) {
+            label->setString(fmt::format("WG: {}\nDirect: {}", status.wireGuardCount, status.directCount).c_str());
+        }
+    }
+    label->limitLabelWidth(available, scale, 0.f);
 }
 
 void TrafficControllerPopup::spawnPingCheck(TrafficCategory cat) {
@@ -317,6 +349,13 @@ void TrafficControllerPopup::updateLog() {
 
 void TrafficControllerPopup::onRefresh(float dt) {
     m_statusLabel->setString(routingStatus().c_str());
+    m_statusLabel->limitLabelWidth(280.f, 0.6f, 0.f); // Leave room for Tunnel IP.
+    if (m_udpLabel) {
+        const auto stats = gtc::network::udpStats();
+        m_udpLabel->setString(fmt::format("UDP: {} relays | {} queued | {} received | {} dropped",
+            gtc::network::udpRelayCount(), stats.queued, stats.delivered, stats.dropped).c_str());
+        m_udpLabel->limitLabelWidth(m_size.width - 40.f, 0.5f, 0.f);
+    }
     for (size_t i = 0; i < categories.size(); i++) {
         auto cat = static_cast<TrafficCategory>(i);
         if (gtc::network::sessionState() == gtc::network::SessionState::Direct) {

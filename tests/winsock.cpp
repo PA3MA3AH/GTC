@@ -5,15 +5,19 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
 using namespace gtc::network;
+using namespace gtc::core;
+using enum TrafficCategory;
 
 namespace {
 SessionState state = SessionState::Ready;
 uint16_t relayPort = 0;
 SOCKET listener;
+const char* expectedTarget = "192.0.2.1";
 
 void check(bool ok, int line) {
     if (ok) return;
@@ -21,6 +25,32 @@ void check(bool ok, int line) {
     std::exit(1);
 }
 #define CHECK(expr) check((expr), __LINE__)
+
+struct Counts {
+    uint64_t redirects = redirectedCount();
+    std::array<uint64_t, categories.size()> wg{}, direct{};
+
+    Counts() {
+        for (size_t i = 0; i < categories.size(); ++i) {
+            auto row = TrafficState::instance().getStatus(static_cast<TrafficCategory>(i));
+            wg[i] = row.wireGuardCount;
+            direct[i] = row.directCount;
+        }
+    }
+    bool operator==(const Counts&) const = default;
+};
+
+void checkAttempt(Counts before, TrafficCategory category, Protocol mode) {
+    if (mode == Protocol::WireGuard) ++before.redirects;
+    if (category != Other && category != Shared) {
+        auto& counters = mode == Protocol::WireGuard ? before.wg : before.direct;
+        ++counters[static_cast<size_t>(category)];
+    }
+    CHECK(Counts{} == before);
+    auto log = TrafficState::instance().getLogSnapshot();
+    auto prefix = std::string(mode == Protocol::WireGuard ? "[WG " : "[Direct ") + categoryLabel(category) + " ";
+    CHECK(!log.empty() && log.back().starts_with(prefix));
+}
 
 sockaddr_in address(const char* ip, uint16_t port) {
     sockaddr_in target{};
@@ -41,6 +71,7 @@ void checkPeer(SOCKET client) {
 }
 
 void testLocalAndUdp() {
+    Counts before;
     auto local = address("127.0.0.1", relayPort);
     SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     CHECK(connect(client, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0);
@@ -49,11 +80,12 @@ void testLocalAndUdp() {
     SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(connect(udp, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == 0);
     closesocket(udp);
-    CHECK(redirectedCount() == 0);
+    CHECK(Counts{} == before);
 }
 
-void testNonblocking() {
-    auto target = address("192.0.2.1", 443);
+void testNonblocking(TrafficCategory category) {
+    Counts before;
+    auto target = address(expectedTarget, 443);
     SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     u_long mode = 1;
     CHECK(ioctlsocket(client, FIONBIO, &mode) == 0);
@@ -65,9 +97,11 @@ void testNonblocking() {
     CHECK(select(0, nullptr, &writes, nullptr, &timeout) == 1);
     CHECK(target.sin_port == htons(443));
     checkPeer(client);
+    checkAttempt(before, category, Protocol::WireGuard);
 }
 
 void testDualStack() {
+    Counts before;
     SOCKET client = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     DWORD only = 0;
     CHECK(setsockopt(client, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&only), sizeof(only)) == 0);
@@ -77,20 +111,29 @@ void testDualStack() {
     auto* dst = reinterpret_cast<sockaddr*>(&target);
     CHECK(inet_pton(AF_INET6, "2001:db8::1", &target.sin6_addr) == 1);
     CHECK(connect(client, dst, sizeof(target)) == SOCKET_ERROR && WSAGetLastError() == WSAENETUNREACH);
+    CHECK(Counts{} == before);
     CHECK(inet_pton(AF_INET6, "::ffff:192.0.2.1", &target.sin6_addr) == 1);
     CHECK(WSAConnect(client, dst, sizeof(target), nullptr, nullptr, nullptr, nullptr) == 0);
     checkPeer(client);
+    checkAttempt(before, Other, Protocol::WireGuard);
 }
 
-void testConnectEx() {
-    SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    auto any = address("0.0.0.0", 0);
-    CHECK(bind(client, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0);
+LPFN_CONNECTEX connectExFor(SOCKET client) {
     GUID id = WSAID_CONNECTEX;
     LPFN_CONNECTEX fn = nullptr;
     DWORD bytes = 0;
     CHECK(WSAIoctl(client, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id),
         &fn, sizeof(fn), &bytes, nullptr, nullptr) == 0);
+    return fn;
+}
+
+void testConnectEx() {
+    Counts before;
+    SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    auto any = address("0.0.0.0", 0);
+    CHECK(bind(client, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0);
+    auto fn = connectExFor(client);
+    DWORD bytes = 0;
     auto target = address("192.0.2.1", 443);
     OVERLAPPED event{};
     event.hEvent = WSACreateEvent();
@@ -106,64 +149,154 @@ void testConnectEx() {
     closesocket(accepted);
     WSACloseEvent(event.hEvent);
     closesocket(client);
+    checkAttempt(before, Other, Protocol::WireGuard);
 }
 
 void testBlocked() {
-    auto target = address("192.0.2.1", 443);
+    Counts before;
+    auto target = address(expectedTarget, 443);
     SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    auto savedPort = relayPort;
     relayPort = 0;
     for (auto mode : {SessionState::Ready, SessionState::Blocked}) {
         state = mode;
         CHECK(connect(client, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == SOCKET_ERROR);
         CHECK(WSAGetLastError() == WSAENETUNREACH);
+        CHECK(Counts{} == before);
     }
+    state = SessionState::Ready;
+    relayPort = savedPort;
     closesocket(client);
 }
 
-void testCategoryRouting() {
-    using namespace gtc::core;
-    auto& traffic = TrafficState::instance();
-    auto cat = TrafficCategory::GdOnline;
-    dnsCache().remember("192.0.2.1", 443, cat);
-    testNonblocking();
-    CHECK(traffic.getStatus(cat).wireGuardCount == 1);
-    traffic.setProtocol(cat, Protocol::Direct);
-    auto target = address("192.0.2.1", 443);
-    // An unbound ConnectEx is rejected by Winsock without sending anything.
+void testRejectedAttempt(TrafficCategory category, Protocol mode) {
+    Counts before;
+    auto target = address(expectedTarget, 443);
+    // Winsock rejects unbound ConnectEx after routing, before any packet is sent.
     SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    GUID id = WSAID_CONNECTEX;
-    LPFN_CONNECTEX fn = nullptr;
+    auto fn = connectExFor(client);
     DWORD bytes = 0;
-    CHECK(WSAIoctl(client, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id),
-        &fn, sizeof(fn), &bytes, nullptr, nullptr) == 0);
     OVERLAPPED event{};
-    state = SessionState::Blocked;
     CHECK(!fn(client, reinterpret_cast<sockaddr*>(&target), sizeof(target), nullptr, 0, &bytes, &event));
     CHECK(WSAGetLastError() == WSAEINVAL);
-    CHECK(traffic.getStatus(cat).directCount == 1);
     closesocket(client);
-    state = SessionState::Ready;
+    checkAttempt(before, category, mode);
+}
 
+void testDirectRoundTrips() {
+    constexpr auto ip = "192.0.2.1";
+    auto target = address(ip, 0);
+    auto* addr = reinterpret_cast<sockaddr*>(&target);
+    SOCKET server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(server != INVALID_SOCKET);
+    if (bind(server, addr, sizeof(target)) == SOCKET_ERROR) {
+        std::printf("SKIP TCP Direct round trips: cannot bind local TEST-NET-1 %s (WSA %d)\n",
+                    ip, WSAGetLastError());
+        closesocket(server);
+        return;
+    }
+    int length = sizeof(target);
+    CHECK(getsockname(server, addr, &length) == 0);
+    const auto port = ntohs(target.sin_port);
+    CHECK(port != 0 && target.sin_addr.s_addr == address(ip, 0).sin_addr.s_addr);
+    CHECK(listen(server, 1) == 0);
+
+    auto& traffic = TrafficState::instance();
+    for (size_t i = 0; i < categories.size(); ++i) {
+        auto cat = static_cast<TrafficCategory>(i);
+        dnsCache().remember(ip, port, cat);
+        CHECK(dnsCache().lookup(ip, port) == cat);
+        traffic.setProtocol(cat, Protocol::Direct);
+        Counts before;
+        SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(client != INVALID_SOCKET);
+        CHECK(connect(client, addr, sizeof(target)) == 0);
+        sockaddr_in peer{};
+        length = sizeof(peer);
+        CHECK(getpeername(client, reinterpret_cast<sockaddr*>(&peer), &length) == 0);
+        CHECK(peer.sin_addr.s_addr == target.sin_addr.s_addr && peer.sin_port == target.sin_port);
+        SOCKET accepted = accept(server, nullptr, nullptr);
+        CHECK(accepted != INVALID_SOCKET);
+        const char request = static_cast<char>('A' + i);
+        const char reply = static_cast<char>('a' + i);
+        char received = 0;
+        CHECK(send(client, &request, 1, 0) == 1);
+        CHECK(recv(accepted, &received, 1, 0) == 1 && received == request);
+        CHECK(send(accepted, &reply, 1, 0) == 1);
+        CHECK(recv(client, &received, 1, 0) == 1 && received == reply);
+        closesocket(accepted);
+        closesocket(client);
+        checkAttempt(before, cat, Protocol::Direct);
+        traffic.setProtocol(cat, Protocol::WireGuard);
+        // Expire this observation before reusing the IP, or the cache reports Shared.
+        dnsCache().remember(ip, port, cat, std::chrono::steady_clock::now() - std::chrono::hours(1));
+        std::printf("TCP Direct round trip passed: %s\n", categories[i].name);
+    }
+    closesocket(server);
+}
+
+void testCategoryRouting() {
+    auto& traffic = TrafficState::instance();
+    constexpr std::array targets{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"};
+    static_assert(targets.size() == categories.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+        auto cat = static_cast<TrafficCategory>(i);
+        expectedTarget = targets[i];
+        dnsCache().remember(expectedTarget, 443, cat);
+        testNonblocking(cat);
+        testBlocked();
+        testRejectedAttempt(cat, Protocol::WireGuard);
+        traffic.setProtocol(cat, Protocol::Direct);
+        testRejectedAttempt(cat, Protocol::Direct);
+        state = SessionState::Blocked;
+        testRejectedAttempt(cat, Protocol::Direct);
+        state = SessionState::Ready;
+        traffic.setProtocol(cat, Protocol::WireGuard);
+        testNonblocking(cat);
+    }
+}
+
+void testFallbacks() {
+    for (auto cat : {GlobedOnline, GeodeModsUpdate, GdMusicDownload, GdOnline}) {
+        TrafficState::instance().setProtocol(cat, Protocol::Direct);
+    }
+    expectedTarget = "192.0.2.10";
+    testNonblocking(Other);
+    dnsCache().remember(expectedTarget, 443, GeodeModsUpdate);
+    dnsCache().remember(expectedTarget, 443, GdOnline);
+    testNonblocking(Shared);
+
+    expectedTarget = "192.0.2.1";
+    addrinfo hints{};
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
     addrinfo* list = nullptr;
-    CHECK(getaddrinfo("192.0.2.1", "443", nullptr, &list) == 0);
+    CHECK(getaddrinfo(expectedTarget, "443", &hints, &list) == 0);
     freeaddrinfo(list);
-    CHECK(dnsCache().lookup("192.0.2.1", 443) == TrafficCategory::Shared);
-    testNonblocking();
-    CHECK(redirectedCount() == 5);
-    CHECK(traffic.getStatus(cat).directCount == 1);
+    CHECK(dnsCache().lookup(expectedTarget, 443) == Shared);
+    testNonblocking(Shared);
 
-    dnsCache().remember("2001:db8::1", 443, cat);
+    dnsCache().remember("2001:db8::1", 443, GdOnline);
+    ADDRINFOW wideHints{};
+    wideHints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
     ADDRINFOW* wide = nullptr;
-    CHECK(GetAddrInfoW(L"2001:db8::1", L"443", nullptr, &wide) == 0);
+    CHECK(GetAddrInfoW(L"2001:db8::1", L"443", &wideHints, &wide) == 0);
     FreeAddrInfoW(wide);
-    CHECK(dnsCache().lookup("2001:db8::1", 443) == TrafficCategory::Shared);
+    CHECK(dnsCache().lookup("2001:db8::1", 443) == Shared);
+
+    expectedTarget = "192.0.2.2";
+    stopDnsRefresh();
+    CHECK(!dnsHooksReady());
+    testNonblocking(Other);
 }
 }
 
 // Substitute only the tunnel; all Winsock calls and the MinHook detours are real.
 SessionState gtc::network::sessionState() { return state; }
+UdpRelay::UdpRelay(const char*, uint16_t, uint16_t, uint32_t) { CHECK(false); }
+UdpRelay::~UdpRelay() = default;
+uint16_t UdpRelay::loopbackPort() const { return 0; }
 uint16_t gtc::network::openStream(const char* ip, uint16_t port) {
-    CHECK(std::string(ip) == "192.0.2.1" && port == 443);
+    CHECK(std::string(ip) == expectedTarget && port == 443);
     return relayPort;
 }
 
@@ -179,12 +312,12 @@ int main() {
     relayPort = ntohs(local.sin_port);
     CHECK(listen(listener, 8) == 0);
     testLocalAndUdp();
-    testNonblocking();
+    testNonblocking(Other);
     testDualStack();
     testConnectEx();
-    CHECK(redirectedCount() == 3);
+    testDirectRoundTrips();
     testCategoryRouting();
-    testBlocked();
+    testFallbacks();
     closesocket(listener);
     uninstallHooks();
     std::puts("Winsock redirect tests passed");

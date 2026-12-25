@@ -23,6 +23,7 @@ protected:
 
 private:
     CCLabelBMFont* m_statusLabel = nullptr;
+    CCLabelBMFont* m_udpLabel = nullptr;
 
     struct RowUI {
         CCMenuItemSpriteExtra* protocolButton = nullptr;

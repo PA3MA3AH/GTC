@@ -59,17 +59,26 @@ endif()
 target_include_directories(gtc_minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_link_libraries(${PROJECT_NAME} ws2_32 gtc_minhook)
 
-add_executable(gtc_tcp_test EXCLUDE_FROM_ALL tests/winsock.cpp src/network/hooks.cpp src/network/dns_routes.cpp)
-target_compile_definitions(gtc_tcp_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(gtc_tcp_test PRIVATE ws2_32 gtc_minhook)
+foreach(test tcp udp)
+    if(test STREQUAL "tcp")
+        set(test_src tests/winsock.cpp)
+    else()
+        set(test_src tests/udp_winsock.cpp src/network/wg_tunnel.cpp)
+    endif()
+    add_executable(gtc_${test}_test EXCLUDE_FROM_ALL ${test_src}
+        src/network/hooks.cpp src/network/dns_routes.cpp src/network/udp_routes.cpp)
+    target_compile_definitions(gtc_${test}_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(gtc_${test}_test ws2_32 gtc_minhook)
+endforeach()
 
 # --- WireGuard core: rust/gtcwg (BoringTun + smoltcp), see scripts/build-core.sh ---
-target_include_directories(${PROJECT_NAME} PRIVATE
+add_library(gtc_core INTERFACE)
+target_include_directories(gtc_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/boringtun/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/include
 )
 
-target_link_libraries(${PROJECT_NAME}
+target_link_libraries(gtc_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/lib/win64/gtcwg.lib
     bcrypt
     ntdll
@@ -77,3 +86,5 @@ target_link_libraries(${PROJECT_NAME}
     advapi32
     secur32
 )
+target_link_libraries(${PROJECT_NAME} gtc_core)
+target_link_libraries(gtc_udp_test gtc_core)

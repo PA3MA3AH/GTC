@@ -39,6 +39,31 @@ uint16_t openStream(const char* ip, uint16_t port) {
     return tunnel ? gtcwg_open(tunnel.get(), ip, port) : 0;
 }
 
+UdpRelay::UdpRelay(const char* ip, uint16_t port, uint16_t clientPort, uint32_t idleMs) {
+    auto tunnel = session.load();
+    if (!ip || !tunnel || sessionState() != SessionState::Ready) return;
+    localPort = gtcwg_udp_open(tunnel.get(), ip, port, clientPort, idleMs, &id);
+    if (localPort) owner = tunnel;
+}
+
+UdpRelay::~UdpRelay() {
+    // IDs are local to the session that allocated them.
+    if (auto tunnel = owner.lock()) gtcwg_udp_close(tunnel.get(), id);
+}
+
+uint16_t UdpRelay::loopbackPort() const {
+    auto tunnel = owner.lock();
+    if (!tunnel || sessionState() != SessionState::Ready || tunnel != session.load()) return 0;
+    return gtcwg_udp_active(tunnel.get(), id) ? localPort : 0;
+}
+
+UdpStats udpStats() {
+    auto tunnel = session.load();
+    UdpStats stats;
+    if (tunnel) gtcwg_udp_stats(tunnel.get(), &stats.queued, &stats.delivered, &stats.dropped);
+    return stats;
+}
+
 int testWireGuardHandshake() {
     auto tunnel = session.load();
     return tunnel ? gtcwg_handshake(tunnel.get()) : -1;

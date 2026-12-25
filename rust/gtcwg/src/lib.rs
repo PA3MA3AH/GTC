@@ -1,6 +1,10 @@
 //! Userspace WireGuard for GTC: BoringTun (crypto) + smoltcp (TCP/IP).
 //! `open` returns a 127.0.0.1 port; bytes sent there travel through the tunnel.
-//! IPv4 and TCP only. The staticlib also exports BoringTun's own C API.
+//! IPv4 TCP and UDP share one WireGuard peer and one smoltcp interface.
+
+mod udp_relay;
+pub use udp_relay::{UdpRelay, UdpStats, MAX_UDP_PAYLOAD, MAX_UDP_RELAYS};
+use udp_relay::UdpRelays;
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
@@ -73,6 +77,7 @@ enum Command {
 
 pub struct Tunnel {
     commands: mpsc::Sender<Command>,
+    relays: Arc<UdpRelays>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -106,8 +111,10 @@ impl Tunnel {
         let (commands, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let worker = thread::spawn(move || run(tunn, udp, address, receiver, flag));
-        Ok(Tunnel { commands, stop, worker: Some(worker) })
+        let relays = Arc::new(UdpRelays::default());
+        let worker_relays = relays.clone();
+        let worker = thread::spawn(move || run(tunn, udp, address, receiver, flag, worker_relays));
+        Ok(Tunnel { commands, relays, stop, worker: Some(worker) })
     }
 
     /// Listens on 127.0.0.1 for one connection and forwards it to `target`.
@@ -117,6 +124,29 @@ impl Tunnel {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         self.commands.send(Command::Open(listener, target)).map_err(|_| "tunnel thread stopped".to_string())?;
         Ok(port)
+    }
+
+    /// The client must already be bound and send from 127.0.0.1:client_port.
+    /// `idle_ms` selects 60 seconds at 0, or explicit close only at `u32::MAX`.
+    pub fn open_udp(
+        &self, target: SocketAddrV4, client_port: u16, idle_ms: u32,
+    ) -> std::io::Result<UdpRelay> {
+        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+        }
+        self.relays.open(target, client_port, idle_ms)
+    }
+
+    pub fn udp_stats(&self) -> UdpStats {
+        self.relays.stats()
+    }
+
+    pub fn udp_active(&self, id: u64) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) && self.relays.active(id)
+    }
+
+    pub fn close_udp(&self, id: u64) -> bool {
+        self.relays.close(id)
     }
 
     pub fn handshake(&self) -> Option<u32> {
@@ -182,6 +212,7 @@ fn run(
     address: Ipv4Addr,
     commands: mpsc::Receiver<Command>,
     stop: Arc<AtomicBool>,
+    relays: Arc<UdpRelays>,
 ) {
     let started = Instant::now();
     let now = || SmolInstant::from_micros(started.elapsed().as_micros() as i64);
@@ -195,6 +226,7 @@ fn run(
     let mut sockets = SocketSet::new(Vec::new());
     let mut listeners: Vec<(TcpListener, SocketAddrV4, Instant)> = Vec::new();
     let mut conns: Vec<Conn> = Vec::new();
+    let mut finished_tcp = Vec::new();
     let mut next_port = 49152 + (config_seed() % 16000) as u16;
     let mut datagram = vec![0u8; 65536];
     let mut out = vec![0u8; 65536];
@@ -261,18 +293,16 @@ fn run(
         }
 
         iface.poll(now(), &mut device, &mut sockets);
+        let udp_active = relays.pump(&mut sockets, &mut busy);
         conns.retain_mut(|conn| {
             let (keep, moved) = pump(conn, sockets.get_mut::<tcp::Socket>(conn.handle));
             busy |= moved;
+            if !keep { finished_tcp.push(conn.handle); }
             keep
         });
         // Flush FIN/RST/data before removing finished sockets.
         iface.poll(now(), &mut device, &mut sockets);
-        let dead: Vec<SocketHandle> = sockets.iter()
-            .map(|(handle, _)| handle)
-            .filter(|h| !conns.iter().any(|c| c.handle == *h))
-            .collect();
-        for handle in dead {
+        for handle in finished_tcp.drain(..) {
             sockets.remove(handle);
         }
 
@@ -292,7 +322,7 @@ fn run(
         }
 
         if !busy {
-            let idle = conns.is_empty() && listeners.is_empty();
+            let idle = conns.is_empty() && listeners.is_empty() && !udp_active;
             thread::sleep(Duration::from_millis(if idle { 20 } else { 1 }));
         }
     }
@@ -348,6 +378,54 @@ pub unsafe extern "C" fn gtcwg_handshake(tunnel: *const Tunnel) -> i32 {
 pub unsafe extern "C" fn gtcwg_open(tunnel: *const Tunnel, ip: *const c_char, port: u16) -> u16 {
     let (Some(tunnel), Ok(ip)) = (tunnel.as_ref(), text(ip).parse::<Ipv4Addr>()) else { return 0 };
     tunnel.open(SocketAddrV4::new(ip, port)).unwrap_or(0)
+}
+
+/// Returns a loopback UDP port and writes a session-local ID, or returns zero.
+/// # Safety
+/// `tunnel` must be live, `ip` NUL-terminated, and `id` writable for one u64.
+#[no_mangle]
+pub unsafe extern "C" fn gtcwg_udp_open(
+    tunnel: *const Tunnel, ip: *const c_char, port: u16, client_port: u16,
+    idle_ms: u32, id: *mut u64,
+) -> u16 {
+    let Some(id) = id.as_mut() else { return 0 };
+    *id = 0;
+    let (Some(tunnel), Ok(ip)) = (tunnel.as_ref(), text(ip).parse::<Ipv4Addr>()) else { return 0 };
+    let Ok(relay) = tunnel.open_udp(SocketAddrV4::new(ip, port), client_port, idle_ms) else {
+        return 0;
+    };
+    *id = relay.id;
+    relay.port
+}
+
+/// # Safety
+/// `tunnel` must remain live until this call returns.
+#[no_mangle]
+pub unsafe extern "C" fn gtcwg_udp_active(tunnel: *const Tunnel, id: u64) -> i32 {
+    i32::from(tunnel.as_ref().is_some_and(|t| t.udp_active(id)))
+}
+
+/// # Safety
+/// `tunnel` must remain live until this call returns.
+#[no_mangle]
+pub unsafe extern "C" fn gtcwg_udp_close(tunnel: *const Tunnel, id: u64) -> i32 {
+    i32::from(tunnel.as_ref().is_some_and(|t| t.close_udp(id)))
+}
+
+/// Snapshot of this session's UDP relay counters. A null tunnel reports zeros.
+/// # Safety
+/// A non-null `tunnel` must remain live for this call. Each non-null output
+/// must be writable for one aligned u64 and must not alias the tunnel.
+#[no_mangle]
+pub unsafe extern "C" fn gtcwg_udp_stats(
+    tunnel: *const Tunnel, sent: *mut u64, received: *mut u64, dropped: *mut u64,
+) {
+    let stats = tunnel.as_ref().map(Tunnel::udp_stats).unwrap_or_default();
+    for (output, value) in [(sent, stats.sent), (received, stats.received), (dropped, stats.dropped)] {
+        if !output.is_null() {
+            output.write(value);
+        }
+    }
 }
 
 /// # Safety

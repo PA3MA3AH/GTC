@@ -5,7 +5,7 @@
 #include "core/config_store.hpp"
 #include <Geode/loader/GameEvent.hpp>
 #include "network/wg_smoketest.hpp"
-#include "core/traffic_state.hpp"
+#include "core/route_preferences.hpp"
 
 using namespace geode::prelude;
 
@@ -13,19 +13,19 @@ $on_mod(Loaded) {
     log::info("[GTC] loading...");
 
     using namespace gtc::core;
-    for (size_t i = 0; i < categories.size(); ++i) {
-        bool direct = Mod::get()->getSavedValue<bool>(categories[i].directKey, false);
-        TrafficState::instance().setProtocol(static_cast<TrafficCategory>(i),
-            direct ? Protocol::Direct : Protocol::WireGuard);
-    }
+    loadRoutePreferences(*Mod::get());
 
     gtc::network::startSession(loadWireGuardConfig());
     if (!gtc::network::installHooks()) {
         log::error("[GTC] Winsock hooks incomplete; some connections may bypass WireGuard");
-    } else if (!gtc::network::dnsHooksReady()) {
-        log::warn("[GTC] DNS hooks unavailable; category bypass disabled");
-    } else if (gtc::network::sessionState() != gtc::network::SessionState::Direct) {
-        gtc::network::startDnsRefresh();
+    } else {
+        if (!gtc::network::dnsHooksReady()) {
+            log::warn("[GTC] DNS hooks unavailable; category bypass disabled");
+        } else if (gtc::network::sessionState() != gtc::network::SessionState::Direct) {
+            gtc::network::startDnsRefresh();
+        }
+        if (Mod::get()->getSettingValue<bool>("globed-udp") && !gtc::network::installGlobedUdp())
+            log::error("[GTC] Globed UDP hooks unavailable; UDP remains direct");
     }
     gtc::network::runWireGuardSmokeTest();
 }

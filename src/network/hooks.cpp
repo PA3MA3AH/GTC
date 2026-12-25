@@ -1,6 +1,7 @@
 #include "hooks.hpp"
 #include "dns_routes.hpp"
 #include "wg_tunnel.hpp"
+#include "udp_routes.hpp"
 #include "../core/traffic_state.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -8,6 +9,7 @@
 #include <MinHook.h>
 #include <atomic>
 #include <cstring>
+#include <intrin.h>
 
 namespace gtc::network {
 namespace {
@@ -34,7 +36,10 @@ bool localIPv6(const IN6_ADDR& ip) {
 struct Destination {
     const sockaddr* address;
     int length;
+    const void* caller;
+    bool allowUdp = true;
     sockaddr_storage relay{};
+    UdpConnect udp{};
 
     void useLoopback(bool mapped, uint16_t port) {
         if (mapped) {
@@ -61,7 +66,9 @@ int routeExternal(Destination& dst, const char* api, const char* ip, uint16_t po
                   bool ipv6, bool dualStack) {
     using namespace core;
     auto& traffic = TrafficState::instance();
-    auto category = dnsHooksReady() ? dnsCache().lookup(ip, port) : TrafficCategory::Other;
+    const bool globed = DnsCache::isServerPort(port) && isGlobedCaller(dst.caller);
+    auto category = dnsHooksReady() ? dnsCache().lookupTcp(ip, port, globed)
+                                    : TrafficCategory::Other;
     auto mode = traffic.routeFor(category);
     if (mode == Protocol::WireGuard) {
         if (ipv6 || sessionState() != SessionState::Ready || !ready) return WSAENETUNREACH;
@@ -80,13 +87,16 @@ int route(SOCKET socket, Destination& dst, const char* api) {
     const auto state = sessionState();
     if (state == SessionState::Direct || !dst.address || dst.length < 2) return 0;
     const auto family = dst.address->sa_family;
-    if (family != AF_INET && family != AF_INET6) return 0;
+    if (family != AF_INET && family != AF_INET6 && family != AF_UNSPEC) return 0;
 
     WSAPROTOCOL_INFOW protocol{};
     int size = sizeof(protocol);
     if (getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char*>(&protocol), &size))
         return WSAGetLastError();
-    if (protocol.iSocketType != SOCK_STREAM || protocol.iProtocol != IPPROTO_TCP) return 0;
+    if (protocol.iSocketType == SOCK_DGRAM && protocol.iProtocol == IPPROTO_UDP && dst.allowUdp) {
+        return dst.udp.prepare(socket, dst.caller, dst.address, dst.length, dst.relay);
+    }
+    if (family == AF_UNSPEC || protocol.iSocketType != SOCK_STREAM || protocol.iProtocol != IPPROTO_TCP) return 0;
 
     char text[INET6_ADDRSTRLEN]{};
     IN_ADDR ip{};
@@ -122,22 +132,22 @@ bool prepare(SOCKET socket, Destination& dst, const char* api) {
 
 // Keep the caller's socket, async mode, completion events and Winsock return value.
 int WSAAPI hookedConnect(SOCKET s, const sockaddr* name, int length) {
-    Destination dst{name, length};
+    Destination dst{name, length, _ReturnAddress()};
     if (!prepare(s, dst, "connect")) return SOCKET_ERROR;
-    return originalConnect(s, dst.address, dst.length);
+    return dst.udp.finish(s, originalConnect(s, dst.address, dst.length));
 }
 
 int WSAAPI hookedWSAConnect(SOCKET s, const sockaddr* name, int length,
         LPWSABUF caller, LPWSABUF callee, LPQOS sqos, LPQOS gqos) {
-    Destination dst{name, length};
+    Destination dst{name, length, _ReturnAddress()};
     if (!prepare(s, dst, "WSAConnect")) return SOCKET_ERROR;
-    return originalWSAConnect(s, dst.address, dst.length, caller, callee, sqos, gqos);
+    return dst.udp.finish(s, originalWSAConnect(s, dst.address, dst.length, caller, callee, sqos, gqos));
 }
 
 template<int Provider>
 BOOL PASCAL hookedConnectEx(SOCKET s, const sockaddr* name, int length, PVOID data,
         DWORD bytes, LPDWORD sent, LPOVERLAPPED overlapped) {
-    Destination dst{name, length};
+    Destination dst{name, length, _ReturnAddress(), false};
     if (!prepare(s, dst, "ConnectEx")) return FALSE;
     return originalEx[Provider](s, dst.address, dst.length, data, bytes, sent, overlapped);
 }
@@ -187,6 +197,7 @@ bool installHooks() {
 void uninstallHooks() {
     if (!initialized) return;
     stopDnsRefresh();
+    stopGlobedUdp();
     ready = false;
     MH_Uninitialize();
     WSACleanup();

@@ -34,21 +34,26 @@ public:
     }
 
     CategoryStatus getStatus(TrafficCategory cat) {
+        // Other and Shared always use WireGuard and have no configurable row.
+        if (static_cast<size_t>(cat) >= m_status.size()) return {};
         std::lock_guard lock(m_statusMutex);
         return m_status[static_cast<size_t>(cat)];
     }
 
     void setProtocol(TrafficCategory cat, Protocol p) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].protocol = p;
     }
 
     void setPingText(TrafficCategory cat, const std::string& text) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].pingText = text;
     }
 
     void setChecking(TrafficCategory cat, bool v) {
+        if (static_cast<size_t>(cat) >= m_status.size()) return;
         std::lock_guard lock(m_statusMutex);
         m_status[static_cast<size_t>(cat)].checking = v;
     }

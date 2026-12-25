@@ -52,15 +52,30 @@ public:
     }
 
     Category lookup(const std::string& ip, uint16_t port, Clock::time_point now = Clock::now()) {
+        return lookupTcp(ip, port, false, now);
+    }
+
+    static bool isServerPort(uint16_t port) {
+        return port && port != 53 && port != 80 && port != 443 && port != 853;
+    }
+
+    Category lookupTcp(const std::string& ip, uint16_t port, bool globedCaller,
+                       Clock::time_point now = Clock::now()) {
+        // Qunet can resolve numeric server endpoints outside Winsock DNS. Use
+        // caller identity for this connection only, never as a cached IP rule.
+        // Keep web requests and DNS on the usual domain-based policy.
+        const bool server = globedCaller && isServerPort(port);
+        auto fallback = server ? Category::GlobedOnline : Category::Other;
         std::lock_guard lock(mutex);
         auto entry = entries.find(ip);
-        if (entry == entries.end()) return Category::Other;
+        if (entry == entries.end()) return fallback;
         bool seen = false;
-        Category result = Category::Other;
+        Category result = fallback;
         for (size_t i = 0; i < entry->second.size(); ++i) {
             auto& record = entry->second[i];
             if (!record.active(now)) continue;
-            if (seen) return Category::Shared;
+            if (seen || (server && static_cast<Category>(i) != Category::GlobedOnline))
+                return Category::Shared;
             seen = true;
             if (record.matches(port, now)) result = static_cast<Category>(i);
         }
