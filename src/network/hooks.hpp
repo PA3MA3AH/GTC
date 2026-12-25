@@ -1,6 +1,9 @@
 #pragma once
+#include <cstdint>
 
 namespace gtc::network {
-    void installHooks();
+    bool installHooks();
     void uninstallHooks();
+    bool hooksReady();
+    uint64_t redirectedCount();
 }

@@ -1,5 +1,8 @@
 #include <Geode/Geode.hpp>
 #include "network/hooks.hpp"
+#include "network/wg_tunnel.hpp"
+#include "core/config_store.hpp"
+#include <Geode/loader/GameEvent.hpp>
 #include "network/wg_smoketest.hpp"
 #include "core/traffic_state.hpp"
 
@@ -15,6 +18,14 @@ $on_mod(Loaded) {
         TrafficState::instance().setProtocol(static_cast<TrafficCategory>(i), protocol);
     }
 
-    gtc::network::installHooks();
+    gtc::network::startSession(loadWireGuardConfig());
+    if (!gtc::network::installHooks()) {
+        log::error("[GTC] Winsock hooks incomplete; some connections may bypass WireGuard");
+    }
     gtc::network::runWireGuardSmokeTest();
+}
+
+$on_game(Exiting) {
+    gtc::network::stopSession();
+    gtc::network::uninstallHooks();
 }

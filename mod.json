@@ -5,9 +5,9 @@
   },
   "id": "jyste.gtc",
   "name": "Geode Traffic Controller",
-  "version": "v1.3.0",
+  "version": "v1.4.0-beta.1",
   "developer": "Jyste",
-  "description": "GTC (Geode Traffic Controller) shows the game's connections and checks WireGuard handshakes inside Geometry Dash. It does not tunnel traffic yet.",
+  "description": "Routes external IPv4 TCP via an in-game WireGuard session. Local networks, DNS and UDP remain direct. Restart after changing WG Config.",
   "dependencies": {
     "geode.node-ids": ">=v1.23.3"
   },

@@ -29,7 +29,7 @@ add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
 setup_geode_mod(${PROJECT_NAME} EXTERNALS geode.node-ids:1.23.3)
 
-# --- MinHook: fetch source only, compile directly into our own target ---
+# MinHook is linked statically into both the mod and the optional Winsock test.
 CPMAddPackage(
     NAME minhook
     GITHUB_REPOSITORY TsudaKageyu/minhook
@@ -37,7 +37,7 @@ CPMAddPackage(
     DOWNLOAD_ONLY TRUE
 )
 
-target_sources(${PROJECT_NAME} PRIVATE
+add_library(gtc_minhook STATIC
     ${minhook_SOURCE_DIR}/src/buffer.c
     ${minhook_SOURCE_DIR}/src/hook.c
     ${minhook_SOURCE_DIR}/src/trampoline.c
@@ -51,18 +51,17 @@ set_source_files_properties(
 )
 
 if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-    target_sources(${PROJECT_NAME} PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde64.c)
+    target_sources(gtc_minhook PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde64.c)
 else()
-    target_sources(${PROJECT_NAME} PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde32.c)
+    target_sources(gtc_minhook PRIVATE ${minhook_SOURCE_DIR}/src/hde/hde32.c)
 endif()
 
-target_include_directories(${PROJECT_NAME} PRIVATE
-    ${minhook_SOURCE_DIR}/include
-    ${minhook_SOURCE_DIR}/src
-    ${minhook_SOURCE_DIR}/src/hde
-)
+target_include_directories(gtc_minhook PUBLIC ${minhook_SOURCE_DIR}/include)
+target_link_libraries(${PROJECT_NAME} ws2_32 gtc_minhook)
 
-target_link_libraries(${PROJECT_NAME} ws2_32)
+add_executable(gtc_tcp_test EXCLUDE_FROM_ALL tests/winsock.cpp src/network/hooks.cpp)
+target_compile_definitions(gtc_tcp_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(gtc_tcp_test PRIVATE ws2_32 gtc_minhook)
 
 # --- WireGuard core: rust/gtcwg (BoringTun + smoltcp), see scripts/build-core.sh ---
 target_include_directories(${PROJECT_NAME} PRIVATE

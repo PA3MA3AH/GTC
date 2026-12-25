@@ -5,6 +5,7 @@
 #include "../core/ping.hpp"
 #include "../core/config_store.hpp"
 #include "../network/wg_tunnel.hpp"
+#include "../network/hooks.hpp"
 #include "../network/tunnel_check.hpp"
 
 #include <atomic>
@@ -15,6 +16,14 @@ using namespace gtc::core;
 namespace {
 
 std::atomic<bool> s_testRunning = false;
+
+std::string routingStatus() {
+    using namespace gtc::network;
+    if (!hooksReady()) return "Hook error - traffic may bypass WG";
+    if (sessionState() == SessionState::Direct) return "Direct - no WG config at launch";
+    if (sessionState() == SessionState::Blocked) return "TCP blocked - check WG config";
+    return fmt::format("WG TCP | {} redirects | UDP direct", redirectedCount());
+}
 
 // "ip-mode" setting: 0 = IPv4, 1 = IPv6, 2 = both. Call on the main thread.
 int addressFamily() {
@@ -43,8 +52,8 @@ bool TrafficControllerPopup::init() {
 
     auto size = m_size;
 
-    m_statusLabel = CCLabelBMFont::create("monitor only - traffic is not tunneled", "chatFont.fnt");
-    m_statusLabel->setPosition({ size.width / 2.f, size.height - 45.f });
+    m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
+    m_statusLabel->setPosition({ size.width / 2.f - 35.f, size.height - 45.f });
     m_statusLabel->setScale(0.6f);
     m_mainLayer->addChild(m_statusLabel);
 
@@ -296,11 +305,17 @@ void TrafficControllerPopup::updateLog() {
 }
 
 void TrafficControllerPopup::onRefresh(float dt) {
+    m_statusLabel->setString(routingStatus().c_str());
     for (int i = 0; i < 3; i++) {
         auto cat = static_cast<TrafficCategory>(i);
-
-        spawnPingCheck(cat);
-        updateRow(cat);
+        if (gtc::network::sessionState() == gtc::network::SessionState::Direct) {
+            spawnPingCheck(cat);
+            updateRow(cat);
+        } else {
+            m_rows[i].protocolButton->setEnabled(false);
+            m_rows[i].protocolSprite->setString("WireGuard");
+            m_rows[i].pingLabel->setString("TCP only");
+        }
     }
 
     updateLog();
@@ -315,9 +330,8 @@ void TrafficControllerPopup::onOpenVlessConfig(CCObject*) {
 }
 
 void TrafficControllerPopup::onTestHandshake(CCObject*) {
-    auto cfg = loadWireGuardConfig();
-    if (!cfg.isValid()) {
-        TrafficState::instance().pushLog("[WG Test] Config incomplete");
+    if (gtc::network::sessionState() != gtc::network::SessionState::Ready) {
+        TrafficState::instance().pushLog("[WG Test] Check WG Config and restart");
         return;
     }
 
@@ -326,32 +340,20 @@ void TrafficControllerPopup::onTestHandshake(CCObject*) {
         return;
     }
 
-    int family = addressFamily();
     TrafficState::instance().pushLog("[WG Test] Starting handshake test...");
 
-    std::thread([cfg, family]() {
-        auto result = gtc::network::testWireGuardHandshake(cfg, family);
-
-        if (result.success) {
-            TrafficState::instance().pushLog(fmt::format(
-                "[WG Test] SUCCESS - age: {}ms, rtt: {}ms, loss: {:.1f}%",
-                result.timeSinceHandshakeMs,
-                result.estimatedRttMs,
-                result.estimatedLoss * 100.f
-            ));
-        } else {
-            TrafficState::instance().pushLog(fmt::format(
-                "[WG Test] FAILED - {}", result.message
-            ));
-        }
+    std::thread([]() {
+        auto rtt = gtc::network::testWireGuardHandshake();
+        TrafficState::instance().pushLog(rtt >= 0
+            ? fmt::format("[WG Test] SUCCESS - rtt: {}ms", rtt)
+            : "[WG Test] FAILED - no valid response, check endpoint and PSK");
         s_testRunning = false;
     }).detach();
 }
 
 void TrafficControllerPopup::onTunnelIp(CCObject*) {
-    auto cfg = loadWireGuardConfig();
-    if (!cfg.isValid() || cfg.address.empty()) {
-        TrafficState::instance().pushLog("[Tunnel] Config incomplete");
+    if (gtc::network::sessionState() != gtc::network::SessionState::Ready) {
+        TrafficState::instance().pushLog("[Tunnel] Check WG Config and restart");
         return;
     }
     if (s_testRunning.exchange(true)) {
@@ -360,8 +362,8 @@ void TrafficControllerPopup::onTunnelIp(CCObject*) {
     }
 
     TrafficState::instance().pushLog("[Tunnel] Requesting public IP...");
-    std::thread([cfg]() {
-        TrafficState::instance().pushLog("[Tunnel] " + gtc::network::checkTunnelIp(cfg));
+    std::thread([]() {
+        TrafficState::instance().pushLog("[Tunnel] " + gtc::network::checkTunnelIp());
         s_testRunning = false;
     }).detach();
 }

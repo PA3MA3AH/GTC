@@ -66,8 +66,13 @@ struct Conn {
     remote_eof: bool,
 }
 
+enum Command {
+    Open(TcpListener, SocketAddrV4),
+    Handshake(mpsc::Sender<u32>),
+}
+
 pub struct Tunnel {
-    commands: mpsc::Sender<(TcpListener, SocketAddrV4)>,
+    commands: mpsc::Sender<Command>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -110,8 +115,14 @@ impl Tunnel {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        self.commands.send((listener, target)).map_err(|_| "tunnel thread stopped".to_string())?;
+        self.commands.send(Command::Open(listener, target)).map_err(|_| "tunnel thread stopped".to_string())?;
         Ok(port)
+    }
+
+    pub fn handshake(&self) -> Option<u32> {
+        let (tx, rx) = mpsc::channel();
+        self.commands.send(Command::Handshake(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(7)).ok()
     }
 }
 
@@ -169,7 +180,7 @@ fn run(
     mut tunn: Tunn,
     udp: UdpSocket,
     address: Ipv4Addr,
-    commands: mpsc::Receiver<(TcpListener, SocketAddrV4)>,
+    commands: mpsc::Receiver<Command>,
     stop: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
@@ -188,12 +199,22 @@ fn run(
     let mut datagram = vec![0u8; 65536];
     let mut out = vec![0u8; 65536];
     let mut last_timer = Instant::now();
+    let mut probe = None;
 
     while !stop.load(Ordering::Relaxed) {
         let mut busy = false;
 
-        while let Ok((listener, target)) = commands.try_recv() {
-            listeners.push((listener, target, Instant::now()));
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                Command::Open(listener, target) => listeners.push((listener, target, Instant::now())),
+                Command::Handshake(reply) => {
+                    if let TunnResult::WriteToNetwork(packet) = tunn.format_handshake_initiation(&mut out, true) {
+                        if udp.send(packet).is_ok() {
+                            probe = Some(reply);
+                        }
+                    }
+                }
+            }
         }
 
         listeners.retain(|(listener, target, created)| match listener.accept() {
@@ -224,7 +245,15 @@ fn run(
             let mut input: &[u8] = &datagram[..n];
             loop {
                 match tunn.decapsulate(None, input, &mut out) {
-                    TunnResult::WriteToNetwork(p) => { let _ = udp.send(p); input = &[]; }
+                    TunnResult::WriteToNetwork(p) => {
+                        // Only an authenticated handshake response (type 2) completes a probe.
+                        if udp.send(p).is_ok() && input.starts_with(&2u32.to_le_bytes()) {
+                            if let Some(reply) = probe.take() {
+                                let _ = reply.send(tunn.stats().4.unwrap_or_default());
+                            }
+                        }
+                        input = &[];
+                    }
                     TunnResult::WriteToTunnelV4(p, _) => { device.rx.push_back(p.to_vec()); break; }
                     _ => break,
                 }
@@ -302,6 +331,14 @@ pub unsafe extern "C" fn gtcwg_start(
         Ok(Err(message)) => { report(error, error_len, &message); std::ptr::null_mut() }
         Err(_) => { report(error, error_len, "internal error"); std::ptr::null_mut() }
     }
+}
+
+/// Returns fresh handshake RTT in milliseconds, or -1 on timeout/error.
+/// # Safety
+/// `tunnel` must remain live until this blocking call returns.
+#[no_mangle]
+pub unsafe extern "C" fn gtcwg_handshake(tunnel: *const Tunnel) -> i32 {
+    tunnel.as_ref().and_then(Tunnel::handshake).map_or(-1, |ms| ms as i32)
 }
 
 /// Returns the local port, or 0 on failure.

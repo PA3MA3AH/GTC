@@ -27,10 +27,13 @@ fn server(psk: [u8; 32], client: PublicKey) -> (u16, PublicKey) {
         iface.routes_mut().add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1)).unwrap();
         let mut sockets = SocketSet::new(Vec::new());
         let buf = || tcp::SocketBuffer::new(vec![0; 65536]);
-        let handle = sockets.add(tcp::Socket::new(buf(), buf()));
-        sockets.get_mut::<tcp::Socket>(handle).listen(80).unwrap();
-        let (mut input, mut out, mut pending) = (vec![0; 65536], vec![0; 65536], Vec::<u8>::new());
-        loop {
+        let mut listeners = [80, 443].map(|port| {
+            let mut socket = tcp::Socket::new(buf(), buf());
+            socket.listen(port).unwrap();
+            (sockets.add(socket), Vec::<u8>::new())
+        });
+        let (mut input, mut out) = (vec![0; 65536], vec![0; 65536]);
+        while start.elapsed() < Duration::from_secs(30) {
             while let Ok((n, from)) = udp.recv_from(&mut input) {
                 udp.connect(from).unwrap();
                 let mut data: &[u8] = &input[..n];
@@ -43,16 +46,18 @@ fn server(psk: [u8; 32], client: PublicKey) -> (u16, PublicKey) {
                 }
             }
             iface.poll(now(), &mut dev, &mut sockets);
-            let s = sockets.get_mut::<tcp::Socket>(handle);
-            if s.can_recv() && pending.len() < 65536 {
-                s.recv(|d| { pending.extend_from_slice(d); (d.len(), ()) }).unwrap();
-            }
-            if s.can_send() && !pending.is_empty() {
-                let n = s.send_slice(&pending).unwrap();
-                pending.drain(..n);
-            }
-            if s.state() == tcp::State::CloseWait && pending.is_empty() && !s.can_recv() {
-                s.close();
+            for (handle, pending) in &mut listeners {
+                let s = sockets.get_mut::<tcp::Socket>(*handle);
+                if s.can_recv() && pending.len() < 65536 {
+                    s.recv(|d| { pending.extend_from_slice(d); (d.len(), ()) }).unwrap();
+                }
+                if s.can_send() && !pending.is_empty() {
+                    let n = s.send_slice(pending).unwrap();
+                    pending.drain(..n);
+                }
+                if s.state() == tcp::State::CloseWait && pending.is_empty() && !s.can_recv() {
+                    s.close();
+                }
             }
             iface.poll(now(), &mut dev, &mut sockets);
             while let Some(p) = dev.tx.pop_front() {
@@ -95,10 +100,31 @@ fn large_transfer_with_psk_and_half_close() {
 }
 
 #[test]
+fn two_streams_survive_a_session_handshake() {
+    let (tunnel, mut first) = client([3; 32], [3; 32]);
+    let second_port = tunnel.open(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 443)).unwrap();
+    let mut second = TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).unwrap();
+    for round in 0..2 {
+        first.write_all(&[1, round]).unwrap();
+        second.write_all(&[2, round]).unwrap();
+        for (stream, id) in [(&mut first, 1), (&mut second, 2)] {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut data = [0; 2];
+            stream.read_exact(&mut data).unwrap();
+            assert_eq!(data, [id, round]);
+        }
+        if round == 0 {
+            assert!(tunnel.handshake().is_some());
+        }
+    }
+}
+
+#[test]
 fn wrong_psk_passes_no_data() {
-    let (_tunnel, mut stream) = client([3; 32], [4; 32]);
+    let (tunnel, mut stream) = client([3; 32], [4; 32]);
     stream.write_all(b"hello").unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     let mut buf = [0; 16];
     assert!(!matches!(stream.read(&mut buf), Ok(n) if n > 0));
+    assert!(tunnel.handshake().is_none());
 }

@@ -95,11 +95,11 @@ void WireGuardConfigPopup::onSave(CCObject*) {
     cfg.presharedKey = m_presharedKeyInput->getString();
     cfg.allowedIps = m_allowedIpsInput->getString();
 
-    if (!cfg.isValid()) {
+    if (!cfg.isValid() || cfg.address.empty()) {
         m_statusLabel->setString("Missing required fields");
         return;
     }
 
     saveWireGuardConfig(cfg);
-    m_statusLabel->setString("Saved!");
+    m_statusLabel->setString("Saved! Restart the game to apply.");
 }

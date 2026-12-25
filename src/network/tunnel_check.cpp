@@ -1,15 +1,13 @@
 #include "tunnel_check.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <memory>
-
-extern "C" {
-    #include "gtcwg.h"
-}
+#include "hooks.hpp"
+#include "wg_tunnel.hpp"
 
 namespace gtc::network {
 
-std::string checkTunnelIp(const gtc::core::WireGuardConfig& cfg) {
+std::string checkTunnelIp() {
+    if (!hooksReady() || sessionState() != SessionState::Ready) return "FAILED - WG routing unavailable";
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -17,36 +15,27 @@ std::string checkTunnelIp(const gtc::core::WireGuardConfig& cfg) {
     if (getaddrinfo("api.ipify.org", "80", &hints, &found) != 0) {
         return "FAILED - cannot resolve api.ipify.org";
     }
-    char ip[INET_ADDRSTRLEN] = {};
-    inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(found->ai_addr)->sin_addr, ip, sizeof(ip));
+    auto target = *reinterpret_cast<const sockaddr_in*>(found->ai_addr);
     freeaddrinfo(found);
-
-    char error[256] = {};
-    std::unique_ptr<GtcTunnel, decltype(&gtcwg_stop)> tunnel(
-        gtcwg_start(cfg.privateKey.c_str(), cfg.peerPublicKey.c_str(), cfg.presharedKey.c_str(),
-                    cfg.address.c_str(), cfg.endpoint.c_str(), error, sizeof(error)),
-        &gtcwg_stop);
-    if (!tunnel) return std::string("FAILED - ") + error;
-
-    uint16_t port = gtcwg_open(tunnel.get(), ip, 80);
+    if ((ntohl(target.sin_addr.s_addr) >> 24) == 127) return "FAILED - local DNS result";
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (port == 0 || sock == INVALID_SOCKET) {
-        if (sock != INVALID_SOCKET) closesocket(sock);
-        return "FAILED - cannot open local connection";
-    }
+    if (sock == INVALID_SOCKET) return "FAILED - cannot create TCP socket";
 
     DWORD timeoutMs = 15000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_port = htons(port);
-    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sockaddr_in peer{};
+    int size = sizeof(peer);
+    if (connect(sock, reinterpret_cast<sockaddr*>(&target), sizeof(target)) != 0 ||
+        getpeername(sock, reinterpret_cast<sockaddr*>(&peer), &size) != 0 ||
+        peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+        closesocket(sock);
+        return "FAILED - connect was not redirected to the local relay";
+    }
 
     std::string response;
     const std::string request = "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n";
-    if (connect(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0 &&
-        send(sock, request.c_str(), static_cast<int>(request.size()), 0) > 0) {
+    if (send(sock, request.c_str(), static_cast<int>(request.size()), 0) == static_cast<int>(request.size())) {
         char buffer[1024];
         int n = 0;
         while (response.size() < 8192 && (n = recv(sock, buffer, sizeof(buffer), 0)) > 0) {
@@ -59,7 +48,13 @@ std::string checkTunnelIp(const gtc::core::WireGuardConfig& cfg) {
     if (response.find(" 200 ") == std::string::npos || body == std::string::npos) {
         return "FAILED - no answer through the tunnel (check keys, PSK and endpoint)";
     }
-    return "Public IP through tunnel: " + response.substr(body + 4);
+    auto ip = response.substr(body + 4);
+    ip.resize(ip.find_last_not_of("\r\n ") + 1);
+    IN_ADDR parsed{};
+    if (ip.size() >= INET_ADDRSTRLEN || inet_pton(AF_INET, ip.c_str(), &parsed) != 1) {
+        return "FAILED - invalid public IPv4 response";
+    }
+    return "Public IP through tunnel: " + ip;
 }
 
 }

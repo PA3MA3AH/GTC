@@ -11,4 +11,5 @@ GtcTunnel* gtcwg_start(const char* private_key, const char* peer_public_key,
                        const char* endpoint, char* error, size_t error_len);
 // Returns a 127.0.0.1 port that forwards ONE connection to ip:port (0 on failure).
 uint16_t gtcwg_open(const GtcTunnel* tunnel, const char* ip, uint16_t port);
+int32_t gtcwg_handshake(const GtcTunnel* tunnel);
 void gtcwg_stop(GtcTunnel* tunnel);
