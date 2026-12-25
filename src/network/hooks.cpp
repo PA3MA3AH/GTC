@@ -3,6 +3,7 @@
 #include "wg_tunnel.hpp"
 #include "udp_routes.hpp"
 #include "../core/traffic_state.hpp"
+#include "../core/route_log.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -40,6 +41,26 @@ struct Destination {
     bool allowUdp = true;
     sockaddr_storage relay{};
     UdpConnect udp{};
+    core::TrafficCategory category = core::TrafficCategory::Other;
+    std::string details{};
+    bool viaRelay = false;
+
+    int blocked(const char* reason) {
+        core::RouteLog::instance().write(category, false, true, details + " | blocked: " + reason);
+        return WSAENETUNREACH;
+    }
+
+    void recordResult(bool accepted) const {
+        if (details.empty()) return;
+        const int error = WSAGetLastError();
+        const bool pending = !accepted && (error == WSAEWOULDBLOCK || error == WSA_IO_PENDING ||
+                                          error == WSAEINPROGRESS || error == WSAEALREADY);
+        std::string result = viaRelay ? "local relay" : "direct socket";
+        if (accepted) result += " connected";
+        else result += std::string(pending ? " pending" : " failed") + " (WSA " + std::to_string(error) + ")";
+        core::RouteLog::instance().write(category, false, !accepted && !pending, details + " | " + result);
+        WSASetLastError(error);
+    }
 
     void useLoopback(bool mapped, uint16_t port) {
         if (mapped) {
@@ -67,13 +88,20 @@ int routeExternal(Destination& dst, const char* api, const char* ip, uint16_t po
     using namespace core;
     auto& traffic = TrafficState::instance();
     const bool globed = DnsCache::isServerPort(port) && isGlobedCaller(dst.caller);
-    auto category = dnsHooksReady() ? dnsCache().lookupTcp(ip, port, globed)
-                                    : TrafficCategory::Other;
+    auto category = dnsHooksReady() ? dnsCache().lookupTcp(ip, port, globed) : TrafficCategory::Other;
     auto mode = traffic.routeFor(category);
+    dst.category = category;
+    dst.viaRelay = mode == Protocol::WireGuard;
+    const char* reason = !dnsHooksReady() ? "DNS hooks unavailable" :
+        category == TrafficCategory::Shared ? "shared destination" :
+        category == TrafficCategory::Other ? "no DNS match" : globed ? "Globed DLL" : "DNS match";
+    dst.details = std::string(TrafficState::protocolName(mode)) + " | " + reason + " | " + api +
+        (ipv6 ? " IPv6:" : dualStack ? " IPv4-mapped:" : " IPv4:") + std::to_string(port);
     if (mode == Protocol::WireGuard) {
-        if (ipv6 || sessionState() != SessionState::Ready || !ready) return WSAENETUNREACH;
+        if (ipv6) return dst.blocked("native IPv6 unsupported");
+        if (sessionState() != SessionState::Ready || !ready) return dst.blocked("routing unavailable");
         auto localPort = openStream(ip, port);
-        if (!localPort) return WSAENETUNREACH;
+        if (!localPort) return dst.blocked("relay open failed");
         dst.useLoopback(dualStack, localPort);
         ++redirects;
     }
@@ -134,14 +162,18 @@ bool prepare(SOCKET socket, Destination& dst, const char* api) {
 int WSAAPI hookedConnect(SOCKET s, const sockaddr* name, int length) {
     Destination dst{name, length, _ReturnAddress()};
     if (!prepare(s, dst, "connect")) return SOCKET_ERROR;
-    return dst.udp.finish(s, originalConnect(s, dst.address, dst.length));
+    auto result = originalConnect(s, dst.address, dst.length);
+    dst.recordResult(result == 0);
+    return dst.udp.finish(s, result);
 }
 
 int WSAAPI hookedWSAConnect(SOCKET s, const sockaddr* name, int length,
         LPWSABUF caller, LPWSABUF callee, LPQOS sqos, LPQOS gqos) {
     Destination dst{name, length, _ReturnAddress()};
     if (!prepare(s, dst, "WSAConnect")) return SOCKET_ERROR;
-    return dst.udp.finish(s, originalWSAConnect(s, dst.address, dst.length, caller, callee, sqos, gqos));
+    auto result = originalWSAConnect(s, dst.address, dst.length, caller, callee, sqos, gqos);
+    dst.recordResult(result == 0);
+    return dst.udp.finish(s, result);
 }
 
 template<int Provider>
@@ -149,7 +181,9 @@ BOOL PASCAL hookedConnectEx(SOCKET s, const sockaddr* name, int length, PVOID da
         DWORD bytes, LPDWORD sent, LPOVERLAPPED overlapped) {
     Destination dst{name, length, _ReturnAddress(), false};
     if (!prepare(s, dst, "ConnectEx")) return FALSE;
-    return originalEx[Provider](s, dst.address, dst.length, data, bytes, sent, overlapped);
+    auto result = originalEx[Provider](s, dst.address, dst.length, data, bytes, sent, overlapped);
+    dst.recordResult(result != FALSE);
+    return result;
 }
 
 LPFN_CONNECTEX findConnectEx(int family) {

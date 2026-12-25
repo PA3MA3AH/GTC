@@ -216,6 +216,8 @@ void TrafficControllerPopup::onCycleProtocol(CCObject* sender) {
 
     if (!setRoutePreference(*Mod::get(), cat, next)) return;
     const bool udp = cat == TrafficCategory::GlobedOnline && gtc::network::globedUdpReady();
+    log::info("[GTC] {} | new {} connections use {}", categoryLabel(cat), udp ? "TCP/UDP" : "TCP",
+        TrafficState::protocolName(next));
     TrafficState::instance().pushLog(fmt::format("[{}] New {} connections: {}",
         categoryLabel(cat), udp ? "TCP/UDP" : "TCP", TrafficState::protocolName(next)));
     updateRow(cat);
@@ -390,6 +392,8 @@ void TrafficControllerPopup::onTestHandshake(CCObject*) {
 
     std::thread([]() {
         auto rtt = gtc::network::testWireGuardHandshake();
+        if (rtt >= 0) log::info("[GTC] WireGuard handshake OK | RTT={} ms", rtt);
+        else log::warn("[GTC] WireGuard handshake failed: no valid reply");
         TrafficState::instance().pushLog(rtt >= 0
             ? fmt::format("[WG Test] SUCCESS - rtt: {}ms", rtt)
             : "[WG Test] FAILED - no valid response, check endpoint and PSK");
@@ -409,7 +413,10 @@ void TrafficControllerPopup::onTunnelIp(CCObject*) {
 
     TrafficState::instance().pushLog("[Tunnel] Requesting public IP...");
     std::thread([]() {
-        TrafficState::instance().pushLog("[Tunnel] " + gtc::network::checkTunnelIp());
+        auto result = gtc::network::checkTunnelIp();
+        if (result.starts_with("FAILED")) log::warn("[GTC] Tunnel IP | {}", result);
+        else log::info("[GTC] Tunnel IP | IPv4 response via WireGuard");
+        TrafficState::instance().pushLog("[Tunnel] " + result);
         s_testRunning = false;
     }).detach();
 }

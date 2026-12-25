@@ -3,6 +3,7 @@
 #include "hooks.hpp"
 #include "wg_tunnel.hpp"
 #include "../core/traffic_state.hpp"
+#include "../core/route_log.hpp"
 #include <ws2tcpip.h>
 #include <intrin.h>
 #include <MinHook.h>
@@ -53,9 +54,25 @@ void forget(SOCKET s, const Flow& only = {}) {
 }
 
 void remember(const Flow& flow) {
-    std::lock_guard lock(routesMutex);
-    routes.push_back(flow);
-    ++opened;
+    {
+        std::lock_guard lock(routesMutex);
+        routes.push_back(flow);
+        ++opened;
+    }
+    const auto& peer = flow->peer;
+    const bool mapped = peer.ss_family == AF_INET6;
+    auto port = mapped ? reinterpret_cast<const sockaddr_in6&>(peer).sin6_port
+                       : reinterpret_cast<const sockaddr_in&>(peer).sin_port;
+    std::string detail = flow->connected ? "WireGuard | connected socket" : "WireGuard | sendto";
+    detail += mapped ? " IPv4-mapped:" : " IPv4:";
+    core::RouteLog::instance().write(core::TrafficCategory::GlobedOnline, true, false,
+        detail + std::to_string(ntohs(port)) + " | relay opened");
+}
+
+void logRouteError(const char* api, int error) {
+    std::string reason = error == WSAENETUNREACH ? "IPv6 or relay unavailable" : "socket setup failed";
+    core::RouteLog::instance().write(core::TrafficCategory::GlobedOnline, true, true,
+        std::string("WireGuard | ") + api + " blocked: " + reason + " (WSA " + std::to_string(error) + ")");
 }
 
 bool samePeer(const sockaddr_storage& a, const sockaddr* b) {
@@ -199,6 +216,7 @@ int WSAAPI sendTo(SOCKET s, const char* buf, int size, int flags, const sockaddr
         if (!getsockopt(s, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &len) && type == SOCK_DGRAM) {
             int error = makeRoute(s, to, length, false, flow, loopback);
             if (error) {
+                logRouteError("sendto", error);
                 WSASetLastError(error);
                 return SOCKET_ERROR;
             }
@@ -259,6 +277,7 @@ int UdpConnect::prepare(SOCKET s, const void* caller, const sockaddr*& address, 
     if (!enabled.load() || !isGlobedCaller(caller)) return 0;
     replace = true;
     int error = makeRoute(s, address, length, true, flow, storage);
+    if (error) logRouteError("connect", error);
     if (!error && flow) {
         address = reinterpret_cast<sockaddr*>(&storage);
         length = address->sa_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);

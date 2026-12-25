@@ -2,6 +2,7 @@
 #include "../src/network/wg_tunnel.hpp"
 #include "../src/network/dns_routes.hpp"
 #include "../src/core/traffic_state.hpp"
+#include "../src/core/route_log.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -18,6 +19,7 @@ SessionState state = SessionState::Ready;
 uint16_t relayPort = 0;
 SOCKET listener;
 const char* expectedTarget = "192.0.2.1";
+std::string diagnostic;
 
 void check(bool ok, int line) {
     if (ok) return;
@@ -91,6 +93,9 @@ void testNonblocking(TrafficCategory category) {
     CHECK(ioctlsocket(client, FIONBIO, &mode) == 0);
     int result = connect(client, reinterpret_cast<sockaddr*>(&target), sizeof(target));
     CHECK(result == 0 || WSAGetLastError() == WSAEWOULDBLOCK);
+    if (before.redirects == 0) {
+        CHECK(diagnostic.find(result == 0 ? "local relay connected" : "local relay pending") != std::string::npos);
+    }
     fd_set writes{};
     FD_SET(client, &writes);
     timeval timeout{2, 0};
@@ -111,6 +116,7 @@ void testDualStack() {
     auto* dst = reinterpret_cast<sockaddr*>(&target);
     CHECK(inet_pton(AF_INET6, "2001:db8::1", &target.sin6_addr) == 1);
     CHECK(connect(client, dst, sizeof(target)) == SOCKET_ERROR && WSAGetLastError() == WSAENETUNREACH);
+    CHECK(diagnostic.ends_with("blocked: native IPv6 unsupported"));
     CHECK(Counts{} == before);
     CHECK(inet_pton(AF_INET6, "::ffff:192.0.2.1", &target.sin6_addr) == 1);
     CHECK(WSAConnect(client, dst, sizeof(target), nullptr, nullptr, nullptr, nullptr) == 0);
@@ -162,6 +168,7 @@ void testBlocked() {
         state = mode;
         CHECK(connect(client, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == SOCKET_ERROR);
         CHECK(WSAGetLastError() == WSAENETUNREACH);
+        CHECK(diagnostic.ends_with(mode == SessionState::Ready ? "relay open failed" : "routing unavailable"));
         CHECK(Counts{} == before);
     }
     state = SessionState::Ready;
@@ -179,6 +186,8 @@ void testRejectedAttempt(TrafficCategory category, Protocol mode) {
     OVERLAPPED event{};
     CHECK(!fn(client, reinterpret_cast<sockaddr*>(&target), sizeof(target), nullptr, 0, &bytes, &event));
     CHECK(WSAGetLastError() == WSAEINVAL);
+    CHECK(diagnostic.find("ConnectEx IPv4:443") != std::string::npos);
+    CHECK(diagnostic.find("failed (WSA 10022)") != std::string::npos);
     closesocket(client);
     checkAttempt(before, category, mode);
 }
@@ -301,6 +310,11 @@ uint16_t gtc::network::openStream(const char* ip, uint16_t port) {
 }
 
 int main() {
+    RouteLog::instance().setSink([](const std::string& line, bool) {
+        CHECK(line.find("192.0.2.") == std::string::npos && line.find("2001:db8") == std::string::npos);
+        diagnostic = line;
+        WSASetLastError(WSAEFAULT); // Logging must preserve the original result.
+    });
     CHECK(installHooks());
     CHECK(dnsHooksReady());
     listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);

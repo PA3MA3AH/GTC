@@ -1,5 +1,6 @@
 #include "../src/network/dns_cache.hpp"
 #include "../src/core/route_preferences.hpp"
+#include "../src/core/route_log.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -31,6 +32,24 @@ constexpr std::array cases{
     CategoryCase{GdOnline, "www.boomlings.com", "direct-gd"},
 };
 static_assert(cases.size() == categories.size());
+
+void testRouteLog() {
+    static std::deque<std::string> lines;
+    RouteLog log;
+    log.setSink([](const std::string& line, bool warning) {
+        lines.push_back((warning ? "WARN " : "INFO ") + line);
+    });
+    auto now = RouteLog::Clock::now();
+    for (int i = 0; i < 8; ++i) log.write(GdOnline, false, false, "pending", now);
+    log.write(GdOnline, false, true, "failed", now);
+    log.write(GlobedOnline, true, false, "opened", now);
+    log.write(GdOnline, false, false, "pending", now + 5s);
+    CHECK(lines.size() == 4);
+    CHECK(lines[0] == "INFO TCP GD | pending");
+    CHECK(lines[1] == "WARN TCP GD | failed");
+    CHECK(lines[2] == "INFO UDP Globed | opened");
+    CHECK(lines[3].ends_with("previous repeats suppressed: 7"));
+}
 
 void testNames() {
     for (const auto& item : cases) {
@@ -217,6 +236,7 @@ void testConcurrentDns() {
 }
 
 int main() {
+    testRouteLog();
     testNames();
     testIndependentChoices();
     testRoutePreferences();
