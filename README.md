@@ -1,6 +1,6 @@
 # Geode Traffic Controller
 
-**v1.4.0-beta.5** by **Jyste** · `jyste.gtc`
+**v1.4.0-beta.6** by **Jyste** · `jyste.gtc`
 
 <img src="logo.png" width="150" alt="the mod's logo" />
 
@@ -14,6 +14,9 @@ Choose **WireGuard** or **Direct** for new TCP connections from Geometry Dash an
 2. Open **WG Config**. Enter the client private key, tunnel IPv4 address, peer public key and endpoint (`host:port` with IPv4 support). Include the preshared key if your peer uses one. Select **Save** and restart the game.
 3. Use **Test Handshake** to check the peer response. **Tunnel IP** makes an HTTP request to `api.ipify.org` through the relay and displays the public IPv4 address in the log. This checks one connection.
 4. Click a category's route button to switch between **WireGuard** (default) and **Direct**. GTC saves the choice and applies it to new connections immediately. Existing connections keep their route.
+5. **Music CDN** sends a plain HTTP `HEAD /` to `audio.ngfiles.com` on port 80. It reports the socket route and HTTP status, without following redirects or requesting audio. The test counts as one TCP attempt. A reply confirms HTTP reachability only; it does not verify a song download or HTTPS.
+
+Geode's log includes the category, route, matching rule, socket API, family, port and immediate Winsock result. A pending connection can still fail; a connected WireGuard relay only confirms the local hop. Identical messages within five seconds are grouped. GTC omits endpoint IPs and WireGuard keys from these diagnostics. The in-game panel can still show IPs.
 
 GTC saves the configuration in Geode's mod data. Keep it private and redact addresses from logs and screenshots before sharing them. **Allowed IPs** is saved but does not control routing. **VLESS Config** can validate and save a URI; VLESS routing is unavailable.
 

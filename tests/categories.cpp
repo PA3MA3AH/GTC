@@ -1,4 +1,5 @@
 #include "../src/network/dns_cache.hpp"
+#include "../src/network/http_status.hpp"
 #include "../src/core/route_preferences.hpp"
 #include "../src/core/route_log.hpp"
 #include <cstdio>
@@ -236,6 +237,11 @@ void testConcurrentDns() {
 }
 
 int main() {
+    CHECK(gtc::network::httpStatus("HTTP/1.1 200 OK\r\n") == 200);
+    CHECK(gtc::network::httpStatus("HTTP/1.0 403 Forbidden\r\n") == 403);
+    CHECK(gtc::network::httpStatus("HTTP/1.1 301 Moved\r\n") == 301);
+    for (auto invalid : {"", "HTTP/1.1 2", "HTTP/1.1 2001", "HTTP/1.1 60x", "header: 200 OK"})
+        CHECK(gtc::network::httpStatus(invalid) == 0);
     testRouteLog();
     testNames();
     testIndependentChoices();

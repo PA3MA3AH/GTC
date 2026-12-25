@@ -62,7 +62,7 @@ bool TrafficControllerPopup::init() {
     auto size = m_size;
 
     m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
-    m_statusLabel->setPosition({ size.width / 2.f - 35.f, size.height - 45.f });
+    m_statusLabel->setPosition({ size.width / 2.f, size.height - 45.f });
     m_mainLayer->addChild(m_statusLabel);
 
     m_buttonMenu = CCMenu::create();
@@ -203,6 +203,13 @@ bool TrafficControllerPopup::init() {
         ipSprite, this, menu_selector(TrafficControllerPopup::onTunnelIp));
     ipButton->setPosition({ size.width - 55.f, size.height - 45.f });
     configMenu->addChild(ipButton);
+
+    auto musicSprite = ButtonSprite::create("Music CDN", "goldFont.fnt", "GJ_button_04.png", 0.5f);
+    musicSprite->setScale(0.8f);
+    auto musicButton = CCMenuItemSpriteExtra::create(
+        musicSprite, this, menu_selector(TrafficControllerPopup::onMusicCdn));
+    musicButton->setPosition({ 55.f, size.height - 45.f });
+    configMenu->addChild(musicButton);
 
     return true;
 }
@@ -351,7 +358,7 @@ void TrafficControllerPopup::updateLog() {
 
 void TrafficControllerPopup::onRefresh(float dt) {
     m_statusLabel->setString(routingStatus().c_str());
-    m_statusLabel->limitLabelWidth(280.f, 0.6f, 0.f); // Leave room for Tunnel IP.
+    m_statusLabel->limitLabelWidth(196.f, 0.6f, 0.f);
     if (m_udpLabel) {
         const auto stats = gtc::network::udpStats();
         m_udpLabel->setString(fmt::format("UDP: {} relays | {} queued | {} received | {} dropped",
@@ -402,21 +409,31 @@ void TrafficControllerPopup::onTestHandshake(CCObject*) {
 }
 
 void TrafficControllerPopup::onTunnelIp(CCObject*) {
+    runHttpCheck(false);
+}
+
+void TrafficControllerPopup::onMusicCdn(CCObject*) {
+    runHttpCheck(true);
+}
+
+void TrafficControllerPopup::runHttpCheck(bool music) {
+    const std::string tag = music ? "[Music CDN] " : "[Tunnel] ";
     if (gtc::network::sessionState() != gtc::network::SessionState::Ready) {
-        TrafficState::instance().pushLog("[Tunnel] Check WG Config and restart");
+        TrafficState::instance().pushLog(tag + "Check WG Config and restart");
         return;
     }
     if (s_testRunning.exchange(true)) {
-        TrafficState::instance().pushLog("[Tunnel] Another test is running");
+        TrafficState::instance().pushLog(tag + "Another test is running");
         return;
     }
 
-    TrafficState::instance().pushLog("[Tunnel] Requesting public IP...");
-    std::thread([]() {
-        auto result = gtc::network::checkTunnelIp();
-        if (result.starts_with("FAILED")) log::warn("[GTC] Tunnel IP | {}", result);
+    TrafficState::instance().pushLog(tag + (music ? "Checking audio.ngfiles.com..." : "Requesting public IP..."));
+    std::thread([music, tag]() {
+        auto result = music ? gtc::network::checkMusicCdn() : gtc::network::checkTunnelIp();
+        if (result.starts_with("FAILED")) log::warn("[GTC] {}{}", tag, result);
+        else if (music) log::info("[GTC] Music CDN | audio.ngfiles.com | {}", result);
         else log::info("[GTC] Tunnel IP | IPv4 response via WireGuard");
-        TrafficState::instance().pushLog("[Tunnel] " + result);
+        TrafficState::instance().pushLog(tag + result);
         s_testRunning = false;
     }).detach();
 }

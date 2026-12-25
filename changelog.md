@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.0-beta.6
+- Add the Music CDN HTTP header check and report its route and status.
+- Log route decisions, pending socket operations, errors, UDP relay creation and session totals in Geode. Suppress repeated events and omit IPs and key material from these logs.
+
 ## v1.4.0-beta.5
 - Recognize numeric TCP servers by the calling Globed DLL, independently of the UDP setting. Keep ports 53, 80, 443 and 853 on the DNS policy. Conflicting associations stay on WireGuard.
 

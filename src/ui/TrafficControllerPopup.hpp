@@ -20,6 +20,8 @@ protected:
     void onOpenVlessConfig(CCObject*);
     void onTestHandshake(CCObject*);
     void onTunnelIp(CCObject*);
+    void onMusicCdn(CCObject*);
+    void runHttpCheck(bool music);
 
 private:
     CCLabelBMFont* m_statusLabel = nullptr;

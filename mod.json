@@ -5,7 +5,7 @@
   },
   "id": "jyste.gtc",
   "name": "Geode Traffic Controller",
-  "version": "v1.4.0-beta.5",
+  "version": "v1.4.0-beta.6",
   "developer": "Jyste",
   "description": "Choose WireGuard or Direct for new TCP connections. Optional experimental IPv4 UDP routing for Globed. LAN and system DNS stay direct.",
   "dependencies": {
