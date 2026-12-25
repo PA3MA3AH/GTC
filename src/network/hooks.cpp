@@ -1,4 +1,5 @@
 #include "hooks.hpp"
+#include "dns_routes.hpp"
 #include "wg_tunnel.hpp"
 #include "../core/traffic_state.hpp"
 #include <winsock2.h>
@@ -56,6 +57,25 @@ struct Destination {
     }
 };
 
+int routeExternal(Destination& dst, const char* api, const char* ip, uint16_t port,
+                  bool ipv6, bool dualStack) {
+    using namespace core;
+    auto& traffic = TrafficState::instance();
+    auto category = dnsHooksReady() ? dnsCache().lookup(ip, port) : TrafficCategory::Other;
+    auto mode = traffic.routeFor(category);
+    if (mode == Protocol::WireGuard) {
+        if (ipv6 || sessionState() != SessionState::Ready || !ready) return WSAENETUNREACH;
+        auto localPort = openStream(ip, port);
+        if (!localPort) return WSAENETUNREACH;
+        dst.useLoopback(dualStack, localPort);
+        ++redirects;
+    }
+    traffic.countConnection(category, mode);
+    const char* label = mode == Protocol::Direct ? "Direct" : "WG";
+    traffic.pushLog(std::string("[") + label + " " + categoryLabel(category) + " " + api + "] " + ip + ":" + std::to_string(port));
+    return 0;
+}
+
 int route(SOCKET socket, Destination& dst, const char* api) {
     const auto state = sessionState();
     if (state == SessionState::Direct || !dst.address || dst.length < 2) return 0;
@@ -68,15 +88,19 @@ int route(SOCKET socket, Destination& dst, const char* api) {
         return WSAGetLastError();
     if (protocol.iSocketType != SOCK_STREAM || protocol.iProtocol != IPPROTO_TCP) return 0;
 
+    char text[INET6_ADDRSTRLEN]{};
     IN_ADDR ip{};
     uint16_t port;
     if (family == AF_INET6) {
         if (dst.length < static_cast<int>(sizeof(sockaddr_in6))) return WSAEFAULT;
         auto* v6 = reinterpret_cast<const sockaddr_in6*>(dst.address);
         if (localIPv6(v6->sin6_addr)) return 0;
-        if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) return WSAENETUNREACH;
-        std::memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
         port = ntohs(v6->sin6_port);
+        if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            if (!inet_ntop(AF_INET6, &v6->sin6_addr, text, sizeof(text))) return WSAEADDRNOTAVAIL;
+            return routeExternal(dst, api, text, port, true, false);
+        }
+        std::memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
     } else {
         if (dst.length < static_cast<int>(sizeof(sockaddr_in))) return WSAEFAULT;
         auto* v4 = reinterpret_cast<const sockaddr_in*>(dst.address);
@@ -85,16 +109,8 @@ int route(SOCKET socket, Destination& dst, const char* api) {
     }
     if (localIPv4(ip)) return 0;
     if (!port) return WSAEADDRNOTAVAIL;
-    if (state != SessionState::Ready || !ready) return WSAENETUNREACH;
-
-    char text[INET_ADDRSTRLEN]{};
     if (!inet_ntop(AF_INET, &ip, text, sizeof(text))) return WSAEADDRNOTAVAIL;
-    auto localPort = openStream(text, port);
-    if (!localPort) return WSAENETUNREACH;
-    dst.useLoopback(protocol.iAddressFamily == AF_INET6, localPort);
-    ++redirects;
-    core::TrafficState::instance().pushLog(std::string("[WG ") + api + "] " + text + ":" + std::to_string(port));
-    return 0;
+    return routeExternal(dst, api, text, port, false, protocol.iAddressFamily == AF_INET6);
 }
 
 bool prepare(SOCKET socket, Destination& dst, const char* api) {
@@ -164,11 +180,13 @@ bool installHooks() {
     success &= attach(v4, &hookedConnectEx<0>, originalEx[0]);
     if (v6 != v4) success &= attach(v6, &hookedConnectEx<1>, originalEx[1]);
     ready = success;
+    if (success) installDnsHooks();
     return success;
 }
 
 void uninstallHooks() {
     if (!initialized) return;
+    stopDnsRefresh();
     ready = false;
     MH_Uninitialize();
     WSACleanup();

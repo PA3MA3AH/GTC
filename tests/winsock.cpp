@@ -1,5 +1,7 @@
 #include "../src/network/hooks.hpp"
 #include "../src/network/wg_tunnel.hpp"
+#include "../src/network/dns_routes.hpp"
+#include "../src/core/traffic_state.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -117,6 +119,45 @@ void testBlocked() {
     }
     closesocket(client);
 }
+
+void testCategoryRouting() {
+    using namespace gtc::core;
+    auto& traffic = TrafficState::instance();
+    auto cat = TrafficCategory::GdOnline;
+    dnsCache().remember("192.0.2.1", 443, cat);
+    testNonblocking();
+    CHECK(traffic.getStatus(cat).wireGuardCount == 1);
+    traffic.setProtocol(cat, Protocol::Direct);
+    auto target = address("192.0.2.1", 443);
+    // An unbound ConnectEx is rejected by Winsock without sending anything.
+    SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    GUID id = WSAID_CONNECTEX;
+    LPFN_CONNECTEX fn = nullptr;
+    DWORD bytes = 0;
+    CHECK(WSAIoctl(client, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id),
+        &fn, sizeof(fn), &bytes, nullptr, nullptr) == 0);
+    OVERLAPPED event{};
+    state = SessionState::Blocked;
+    CHECK(!fn(client, reinterpret_cast<sockaddr*>(&target), sizeof(target), nullptr, 0, &bytes, &event));
+    CHECK(WSAGetLastError() == WSAEINVAL);
+    CHECK(traffic.getStatus(cat).directCount == 1);
+    closesocket(client);
+    state = SessionState::Ready;
+
+    addrinfo* list = nullptr;
+    CHECK(getaddrinfo("192.0.2.1", "443", nullptr, &list) == 0);
+    freeaddrinfo(list);
+    CHECK(dnsCache().lookup("192.0.2.1", 443) == TrafficCategory::Shared);
+    testNonblocking();
+    CHECK(redirectedCount() == 5);
+    CHECK(traffic.getStatus(cat).directCount == 1);
+
+    dnsCache().remember("2001:db8::1", 443, cat);
+    ADDRINFOW* wide = nullptr;
+    CHECK(GetAddrInfoW(L"2001:db8::1", L"443", nullptr, &wide) == 0);
+    FreeAddrInfoW(wide);
+    CHECK(dnsCache().lookup("2001:db8::1", 443) == TrafficCategory::Shared);
+}
 }
 
 // Substitute only the tunnel; all Winsock calls and the MinHook detours are real.
@@ -128,6 +169,7 @@ uint16_t gtc::network::openStream(const char* ip, uint16_t port) {
 
 int main() {
     CHECK(installHooks());
+    CHECK(dnsHooksReady());
     listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     auto local = address("127.0.0.1", 0);
     auto* addr = reinterpret_cast<sockaddr*>(&local);
@@ -141,6 +183,7 @@ int main() {
     testDualStack();
     testConnectEx();
     CHECK(redirectedCount() == 3);
+    testCategoryRouting();
     testBlocked();
     closesocket(listener);
     uninstallHooks();

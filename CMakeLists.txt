@@ -59,7 +59,7 @@ endif()
 target_include_directories(gtc_minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 target_link_libraries(${PROJECT_NAME} ws2_32 gtc_minhook)
 
-add_executable(gtc_tcp_test EXCLUDE_FROM_ALL tests/winsock.cpp src/network/hooks.cpp)
+add_executable(gtc_tcp_test EXCLUDE_FROM_ALL tests/winsock.cpp src/network/hooks.cpp src/network/dns_routes.cpp)
 target_compile_definitions(gtc_tcp_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(gtc_tcp_test PRIVATE ws2_32 gtc_minhook)
 

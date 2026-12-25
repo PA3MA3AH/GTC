@@ -29,7 +29,7 @@ private:
         ButtonSprite* protocolSprite = nullptr;
         CCLabelBMFont* pingLabel = nullptr;
     };
-    RowUI m_rows[3];
+    std::array<RowUI, gtc::core::categories.size()> m_rows{};
 
     CCLabelBMFont* m_logLabel = nullptr;
     CCMenu* m_buttonMenu = nullptr;
