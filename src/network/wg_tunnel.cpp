@@ -18,10 +18,13 @@ static bool parseEndpoint(const std::string& endpoint, std::string& host, std::s
     if (colonPos == std::string::npos) return false;
     host = endpoint.substr(0, colonPos);
     port = endpoint.substr(colonPos + 1);
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
     return !host.empty() && !port.empty();
 }
 
-HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg) {
+HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg, int family) {
     HandshakeTestResult result;
 
     std::string host, port;
@@ -34,7 +37,7 @@ HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg) {
     wireguard_tunnel* tunnel = new_tunnel(
         cfg.privateKey.c_str(),
         cfg.peerPublicKey.c_str(),
-        nullptr,      // preshared key, none for now
+        cfg.presharedKey.empty() ? nullptr : cfg.presharedKey.c_str(),
         25,           // keepalive seconds
         0             // session index prefix
     );
@@ -46,7 +49,7 @@ HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg) {
 
     // --- 2. Resolve + connect UDP socket to the endpoint ---
     addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_protocol = IPPROTO_UDP;
 
@@ -78,46 +81,51 @@ HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg) {
     u_long mode = 1;
     ioctlsocket(sock, FIONBIO, &mode);
 
-    // --- 3. Send the handshake initiation packet ---
+    // --- 3. Send the initiation and wait; resend if nothing valid arrives ---
     std::vector<uint8_t> outBuf(2048);
-    auto initResult = wireguard_force_handshake(tunnel, outBuf.data(), static_cast<uint32_t>(outBuf.size()));
-
-    if (initResult.op != WRITE_TO_NETWORK || initResult.size == 0) {
-        closesocket(sock);
-        tunnel_free(tunnel);
-        result.message = "Failed to produce handshake initiation packet";
-        return result;
-    }
-
-    send(sock, reinterpret_cast<const char*>(outBuf.data()), static_cast<int>(initResult.size), 0);
-
-    // --- 4. Wait for response, feed through wireguard_read, retry a few times ---
     std::vector<uint8_t> recvBuf(2048);
     std::vector<uint8_t> readOutBuf(2048);
 
     bool handshakeDone = false;
+    bool protocolError = false;
     for (int attempt = 0; attempt < 5 && !handshakeDone; attempt++) {
+        // A fresh packet each time: servers drop replayed initiations.
+        auto initResult = wireguard_force_handshake(tunnel, outBuf.data(), static_cast<uint32_t>(outBuf.size()));
+        if (initResult.op == WRITE_TO_NETWORK && initResult.size > 0) {
+            if (send(sock, reinterpret_cast<const char*>(outBuf.data()), static_cast<int>(initResult.size), 0) == SOCKET_ERROR) {
+                result.message = "Failed to send handshake packet";
+                break;
+            }
+        } else if (attempt == 0) {
+            result.message = "Failed to produce handshake initiation packet";
+            break;
+        }
+
         fd_set readSet;
         FD_ZERO(&readSet);
         FD_SET(sock, &readSet);
         timeval tv{ 1, 0 }; // 1 second per attempt
 
-        int selectResult = select(0, &readSet, nullptr, nullptr, &tv);
-        if (selectResult <= 0) continue; // timeout, try again
+        if (select(0, &readSet, nullptr, nullptr, &tv) <= 0) continue; // timeout, resend
 
         int received = recv(sock, reinterpret_cast<char*>(recvBuf.data()), static_cast<int>(recvBuf.size()), 0);
-        if (received <= 0) continue;
+        if (received <= 0) {
+            // e.g. ICMP "port unreachable": wait before the next try
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
 
         auto readResult = wireguard_read(
             tunnel, recvBuf.data(), static_cast<uint32_t>(received),
             readOutBuf.data(), static_cast<uint32_t>(readOutBuf.size())
         );
 
+        if (readResult.op == WIREGUARD_ERROR) {
+            protocolError = true;
+            continue;
+        }
         if (readResult.op == WRITE_TO_NETWORK && readResult.size > 0) {
             send(sock, reinterpret_cast<const char*>(readOutBuf.data()), static_cast<int>(readResult.size), 0);
-        } else if (readResult.op == WIREGUARD_ERROR) {
-            result.message = "wireguard_read reported a protocol error";
-            break;
         }
 
         // Check whether the handshake actually completed
@@ -132,6 +140,9 @@ HandshakeTestResult testWireGuardHandshake(const WireGuardConfig& cfg) {
         }
     }
 
+    if (!handshakeDone && result.message.empty() && protocolError) {
+        result.message = "Protocol error - check that Preshared Key matches the server";
+    }
     if (!handshakeDone && result.message.empty()) {
         result.message = "No valid handshake response received (timeout after 5 attempts)";
     }

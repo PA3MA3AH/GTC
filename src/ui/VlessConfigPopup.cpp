@@ -31,14 +31,10 @@ bool VlessConfigPopup::init() {
     auto existing = loadVlessConfig();
     m_uriInput = TextInput::create(360.f, "vless://uuid@host:port?...");
     m_uriInput->setPosition({ size.width / 2.f, size.height - 90.f });
-    m_uriInput->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=:._-@?&#%");
-    if (existing) {
-        m_uriInput->setString(fmt::format(
-            "vless://{}@{}:{}?security={}&sni={}&pbk={}&sid={}#{}",
-            existing->uuid, existing->host, existing->port,
-            existing->security, existing->sni, existing->publicKey, existing->shortId, existing->remark
-        ));
-    }
+    std::string printable;
+    for (char c = ' '; c <= '~'; c++) printable += c;
+    m_uriInput->setFilter(printable);
+    if (existing) m_uriInput->setString(existing->raw);
     m_mainLayer->addChild(m_uriInput);
 
     m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");

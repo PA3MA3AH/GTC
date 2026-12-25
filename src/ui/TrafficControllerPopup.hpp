@@ -19,6 +19,7 @@ protected:
     void onOpenWgConfig(CCObject*);
     void onOpenVlessConfig(CCObject*);
     void onTestHandshake(CCObject*);
+    void onTunnelIp(CCObject*);
 
 private:
     CCLabelBMFont* m_statusLabel = nullptr;

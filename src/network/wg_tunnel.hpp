@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include "../core/wg_config.hpp"
 
@@ -13,6 +14,6 @@ struct HandshakeTestResult {
 };
 
 // Blocking. Call from a background thread only.
-HandshakeTestResult testWireGuardHandshake(const gtc::core::WireGuardConfig& cfg);
+HandshakeTestResult testWireGuardHandshake(const gtc::core::WireGuardConfig& cfg, int family);
 
 }

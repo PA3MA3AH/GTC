@@ -64,13 +64,14 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 target_link_libraries(${PROJECT_NAME} ws2_32)
 
-# --- BoringTun (WireGuard engine, prebuilt via cargo-xwin) ---
+# --- WireGuard core: rust/gtcwg (BoringTun + smoltcp), see scripts/build-core.sh ---
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/boringtun/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/include
 )
 
 target_link_libraries(${PROJECT_NAME}
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/boringtun/lib/win64/boringtun.lib
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/gtcwg/lib/win64/gtcwg.lib
     bcrypt
     ntdll
     userenv

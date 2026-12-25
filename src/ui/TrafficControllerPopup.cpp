@@ -5,10 +5,24 @@
 #include "../core/ping.hpp"
 #include "../core/config_store.hpp"
 #include "../network/wg_tunnel.hpp"
+#include "../network/tunnel_check.hpp"
 
+#include <atomic>
 #include <thread>
 
 using namespace gtc::core;
+
+namespace {
+
+std::atomic<bool> s_testRunning = false;
+
+// "ip-mode" setting: 0 = IPv4, 1 = IPv6, 2 = both. Call on the main thread.
+int addressFamily() {
+    auto mode = Mod::get()->getSettingValue<int64_t>("ip-mode");
+    return mode == 0 ? AF_INET : mode == 1 ? AF_INET6 : AF_UNSPEC;
+}
+
+}
 
 TrafficControllerPopup* TrafficControllerPopup::create() {
     auto ret = new TrafficControllerPopup();
@@ -29,7 +43,7 @@ bool TrafficControllerPopup::init() {
 
     auto size = m_size;
 
-    m_statusLabel = CCLabelBMFont::create("hooks active", "chatFont.fnt");
+    m_statusLabel = CCLabelBMFont::create("monitor only - traffic is not tunneled", "chatFont.fnt");
     m_statusLabel->setPosition({ size.width / 2.f, size.height - 45.f });
     m_statusLabel->setScale(0.6f);
     m_mainLayer->addChild(m_statusLabel);
@@ -152,6 +166,13 @@ bool TrafficControllerPopup::init() {
     testButton->setPosition({ 350.f, 20.f });
     configMenu->addChild(testButton);
 
+    auto ipSprite = ButtonSprite::create("Tunnel IP", "goldFont.fnt", "GJ_button_04.png", 0.5f);
+    ipSprite->setScale(0.8f);
+    auto ipButton = CCMenuItemSpriteExtra::create(
+        ipSprite, this, menu_selector(TrafficControllerPopup::onTunnelIp));
+    ipButton->setPosition({ size.width - 55.f, size.height - 45.f });
+    configMenu->addChild(ipButton);
+
     return true;
 }
 
@@ -187,14 +208,17 @@ void TrafficControllerPopup::spawnPingCheck(TrafficCategory cat) {
 
     TrafficState::instance().setChecking(cat, true);
 
-    std::thread([cat]() {
+    int family = addressFamily();
+
+    std::thread([cat, family]() {
         std::string text;
 
         switch (cat) {
             case TrafficCategory::GeodeModsUpdate: {
                 int ms = measureTcpPingMs(
                     "api.geode-sdk.org",
-                    443
+                    443,
+                    family
                 );
 
                 text = ms >= 0
@@ -207,12 +231,14 @@ void TrafficControllerPopup::spawnPingCheck(TrafficCategory cat) {
             case TrafficCategory::GdMusicDownload: {
                 int ngMs = measureTcpPingMs(
                     "www.newgrounds.com",
-                    443
+                    443,
+                    family
                 );
 
                 int audioMs = measureTcpPingMs(
                     "audio.ngfiles.com",
-                    443
+                    443,
+                    family
                 );
 
                 text = fmt::format(
@@ -232,7 +258,8 @@ void TrafficControllerPopup::spawnPingCheck(TrafficCategory cat) {
             case TrafficCategory::GlobedOnline: {
                 int ms = measureTcpPingMs(
                     "138.201.21.106",
-                    443
+                    443,
+                    family
                 );
 
                 text = ms >= 0
@@ -294,10 +321,16 @@ void TrafficControllerPopup::onTestHandshake(CCObject*) {
         return;
     }
 
+    if (s_testRunning.exchange(true)) {
+        TrafficState::instance().pushLog("[WG Test] Already running");
+        return;
+    }
+
+    int family = addressFamily();
     TrafficState::instance().pushLog("[WG Test] Starting handshake test...");
 
-    std::thread([cfg]() {
-        auto result = gtc::network::testWireGuardHandshake(cfg);
+    std::thread([cfg, family]() {
+        auto result = gtc::network::testWireGuardHandshake(cfg, family);
 
         if (result.success) {
             TrafficState::instance().pushLog(fmt::format(
@@ -311,5 +344,24 @@ void TrafficControllerPopup::onTestHandshake(CCObject*) {
                 "[WG Test] FAILED - {}", result.message
             ));
         }
+        s_testRunning = false;
+    }).detach();
+}
+
+void TrafficControllerPopup::onTunnelIp(CCObject*) {
+    auto cfg = loadWireGuardConfig();
+    if (!cfg.isValid() || cfg.address.empty()) {
+        TrafficState::instance().pushLog("[Tunnel] Config incomplete");
+        return;
+    }
+    if (s_testRunning.exchange(true)) {
+        TrafficState::instance().pushLog("[Tunnel] Another test is running");
+        return;
+    }
+
+    TrafficState::instance().pushLog("[Tunnel] Requesting public IP...");
+    std::thread([cfg]() {
+        TrafficState::instance().pushLog("[Tunnel] " + gtc::network::checkTunnelIp(cfg));
+        s_testRunning = false;
     }).detach();
 }

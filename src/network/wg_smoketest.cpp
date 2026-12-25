@@ -18,7 +18,6 @@ void runWireGuardSmokeTest() {
     const char* privB64 = x25519_key_to_base64(privateKey);
     const char* pubB64 = x25519_key_to_base64(publicKey);
 
-    log::info("[GTC] Generated private key: {}", privB64);
     log::info("[GTC] Derived public key:    {}", pubB64);
 
     bool valid = check_base64_encoded_x25519_key(pubB64) != 0;
