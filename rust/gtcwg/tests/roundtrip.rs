@@ -23,6 +23,7 @@ fn udp_listener(port: u16) -> udp::Socket<'static> {
 enum PeerMode {
     Roundtrip,
     WindowsUdp,
+    Quic(UdpSocket),
 }
 
 fn server(
@@ -35,6 +36,7 @@ fn server(
     let port = udp.local_addr().unwrap().port();
     let worker = std::thread::spawn(move || {
         let fixture = matches!(mode, PeerMode::WindowsUdp);
+        let mut quic_client = None;
         let address = if fixture { Ipv4Addr::new(192, 0, 2, 1) } else { *UDP_TARGET.ip() };
         let mut tunn = Tunn::new(secret, client, Some(psk), None, 1, None);
         let start = Instant::now();
@@ -82,6 +84,11 @@ fn server(
                 if !fixture && handle == other { continue; }
                 while let Ok((size, from)) = sockets.get_mut::<udp::Socket>(handle).recv_slice(&mut payload) {
                     let data = &payload[..size];
+                    if let PeerMode::Quic(server) = &mode {
+                        quic_client = Some(from.endpoint);
+                        server.send(data).unwrap();
+                        continue;
+                    }
                     if !fixture && data == b"peer-filter" {
                         sockets.get_mut::<udp::Socket>(other).send_slice(b"wrong port", from.endpoint).unwrap();
                     }
@@ -90,6 +97,15 @@ fn server(
                     if !fixture && data == b"two replies" {
                         socket.send_slice(b"second reply", from.endpoint).unwrap();
                     }
+                }
+            }
+            if let (PeerMode::Quic(server), Some(client)) = (&mode, quic_client) {
+                let socket = sockets.get_mut::<udp::Socket>(echo);
+                let mut reply = [0; MAX_UDP_PAYLOAD + 1];
+                while socket.can_send() {
+                    let Ok(size) = server.recv(&mut reply) else { break };
+                    assert!(size <= MAX_UDP_PAYLOAD, "QUIC response exceeds the relay MTU");
+                    socket.send_slice(&reply[..size], client).unwrap();
                 }
             }
             for (handle, pending) in &mut listeners {
@@ -125,12 +141,42 @@ fn windows_udp_fixture() {
 }
 
 fn session(server_psk: [u8; 32], client_psk: [u8; 32]) -> Tunnel {
+    session_with_peer(server_psk, client_psk, PeerMode::Roundtrip)
+}
+
+fn session_with_peer(server_psk: [u8; 32], client_psk: [u8; 32], mode: PeerMode) -> Tunnel {
     let secret = [9u8; 32];
-    let (port, public, _) = server(server_psk, PublicKey::from(&StaticSecret::from(secret)), PeerMode::Roundtrip);
+    let (port, public, _) = server(server_psk, PublicKey::from(&StaticSecret::from(secret)), mode);
     Tunnel::start(
         &B64.encode(secret), &B64.encode(public.as_bytes()), Some(&B64.encode(client_psk)),
         "10.0.0.2/32", &format!("127.0.0.1:{port}"),
     ).unwrap()
+}
+
+/// The helper runs both QUIC endpoints. Only the fake WireGuard peer knows the server port.
+#[test]
+#[ignore = "requires the local OpenSSL helper built by scripts/test-quic.sh"]
+fn quic_over_wireguard() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let helper = std::env::var_os("GTC_QUIC_HELPER").expect("run scripts/test-quic.sh");
+    let mut child = Command::new(helper)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut ports = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ports).unwrap();
+    let (client_port, server_port) = ports.trim().split_once(' ').expect("QUIC helper startup");
+    let forward = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    forward.connect((Ipv4Addr::LOCALHOST, server_port.parse::<u16>().unwrap())).unwrap();
+    forward.set_nonblocking(true).unwrap();
+    let tunnel = session_with_peer([3; 32], [3; 32], PeerMode::Quic(forward));
+    let relay = tunnel.open_udp(UDP_TARGET, client_port.parse().unwrap(), u32::MAX).unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", relay.port).unwrap();
+    let status = child.wait().unwrap();
+    let totals = tunnel.udp_stats();
+    eprintln!("QUIC over WireGuard: {totals:?}");
+    assert!(status.success());
+    assert!(totals.sent > 1 && totals.received > 1);
+    assert_eq!(totals.dropped, 0);
 }
 
 fn client(server_psk: [u8; 32], client_psk: [u8; 32]) -> (Tunnel, TcpStream) {

@@ -74,6 +74,10 @@ From the repository root, run:
 
 You need a C++20 compiler, Rust and Cargo with the locked dependencies already cached. The script runs the category and preference checks with `-DNDEBUG`, runs `cargo test --locked --offline`, and links the C++ session test against the Rust static library. These checks run without Geode or Geometry Dash and do not exercise the Windows hooks or in-game UI.
 
+### Optional QUIC check
+
+Run `bash scripts/test-quic.sh` on Linux with OpenSSL 3.5 or later, including its QUIC server API and development headers. This test uses a local QUIC client, an in-memory test certificate and a local echo server. It verifies 64 KiB of stream data through the Rust UDP relay and a mock WireGuard peer, and checks that the relay reported no drops. It uses no game profile or public servers. The test covers OpenSSL QUIC, not Globed’s ngtcp2 implementation or its choice of datagram sizes.
+
 ## Windows UDP test
 
 The Windows test client stands in for the Globed DLL. It checks connected UDP, multi-peer pings on IPv4 and dual-stack sockets, reconnects, oversized packets, socket cleanup and the DNS failure fallback. It also transfers 1 MiB of synthetic TCP data in the music category while exchanging UDP packets across a new handshake. This test runs without Geometry Dash, Globed, a personal profile or public servers.
